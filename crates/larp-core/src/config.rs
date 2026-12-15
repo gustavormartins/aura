@@ -96,7 +96,8 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
+/// Platform-specific defaults. Explicit LARP_* directory overrides remain unchanged.
+#[cfg(not(target_os = "linux"))]
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
@@ -106,9 +107,73 @@ fn default_dir(name: &str) -> Result<PathBuf> {
     Ok(base.join("larp").join(name))
 }
 
+/// Keep persistent data out of the disposable XDG cache directory on native Linux.
+#[cfg(target_os = "linux")]
+fn default_dir(name: &str) -> Result<PathBuf> {
+    let (variable, fallback) = if name == "cache" {
+        ("XDG_CACHE_HOME", ".cache")
+    } else {
+        ("XDG_DATA_HOME", ".local/share")
+    };
+    let xdg = std::env::var_os(variable);
+    let home = std::env::var_os("HOME");
+    linux_default_dir(name, xdg.as_deref(), home.as_deref(), fallback)
+        .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")
+}
+
+/// XDG paths must be absolute. Accept non-Unicode paths without lossy conversion.
+/// Keep the resolver pure so tests never mutate the process environment.
+#[cfg(target_os = "linux")]
+fn linux_default_dir(name: &str, xdg: Option<&OsStr>, home: Option<&OsStr>, fallback: &str) -> Option<PathBuf> {
+    let absolute = |value: &OsStr| {
+        let path = PathBuf::from(value);
+        path.is_absolute().then_some(path)
+    };
+    let base = xdg.and_then(absolute)
+        .or_else(|| home.and_then(absolute).map(|path| path.join(fallback)))?;
+    Some(base.join("larp").join(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_defaults_separate_persistent_data_and_cache() {
+        let home = Some(OsStr::new("/home/test"));
+        assert_eq!(
+            linux_default_dir("cache", None, home, ".cache"),
+            Some(PathBuf::from("/home/test/.cache/larp/cache"))
+        );
+        assert_eq!(
+            linux_default_dir("data", None, home, ".local/share"),
+            Some(PathBuf::from("/home/test/.local/share/larp/data"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_xdg_absolute_override_wins_without_home() {
+        assert_eq!(
+            linux_default_dir("data", Some(OsStr::new("/storage/data")), None, ".local/share"),
+            Some(PathBuf::from("/storage/data/larp/data"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_xdg_empty_or_relative_path_falls_back() {
+        for invalid in ["", "relative/data"] {
+            assert_eq!(
+                linux_default_dir("data", Some(OsStr::new(invalid)), Some(OsStr::new("/home/test")), ".local/share"),
+                Some(PathBuf::from("/home/test/.local/share/larp/data"))
+            );
+        }
+        assert_eq!(linux_default_dir("cache", None, Some(OsStr::new("relative")), ".cache"), None);
+        assert_eq!(linux_default_dir("cache", None, None, ".cache"), None);
+    }
+
 
     fn env(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
