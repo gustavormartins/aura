@@ -7,6 +7,7 @@
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
 
 pub mod config;
+pub mod frame_pacing;
 pub mod i18n;
 pub mod logging;
 pub mod pad;

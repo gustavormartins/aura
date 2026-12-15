@@ -19,6 +19,7 @@
 //! `LARP_EVEN_PACING`/`JAXE_EVEN_PACING`, GPL-3.0) do for the title's frame
 //! clock; here at the present.
 
+use larp_core::frame_pacing::plan_with;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -53,16 +54,6 @@ fn even() -> bool {
 /// how long to wait, and the slot after it.
 fn plan(next: Option<Instant>, now: Instant, interval: Duration) -> (Duration, Instant) {
     plan_with(next, now, interval, even())
-}
-
-fn plan_with(next: Option<Instant>, now: Instant, interval: Duration, even: bool) -> (Duration, Instant) {
-    match next {
-        Some(slot) if slot >= now => (slot - now, slot + interval),
-        // Late by less than half an interval, catching up: no wait, the grid holds.
-        Some(slot) if !even && now - slot < interval / 2 => (Duration::ZERO, slot + interval),
-        // Late by more (a load, a hitch): the grid starts again from now.
-        _ => (Duration::ZERO, now + interval),
-    }
 }
 
 /// Before the title's present: waits for its slot on the grid.
