@@ -1,0 +1,23 @@
+name: Linux portable crates
+on:
+  push:
+    branches: [linux-port]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [larp-core, larp-formats, larp-pe, larp-tracy]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Select pinned Rust toolchain
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Compile and test portable crate
+        run: cargo +1.98.1 test --locked --package "${{ matrix.crate }}"
