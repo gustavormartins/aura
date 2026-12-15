@@ -236,3 +236,14 @@ The expected red values are 255, approximately 128 and 32 (one UNORM
 rounding unit tolerated on filtered levels). Existing precomputed mip
 tests remain. This is RGBA8 linear blit coverage, not a general mip
 streaming implementation. Cache impact NONE. CI pending.
+
+### Observable scalar translation subset
+
+The experimental emitter now lowers straight-line ordinary SGPR move,
+unsigned add/subtract, low-word multiply and bitwise and/or/xor to
+SPIR-V. A synthetic compute ABI writes final s0 to storage buffer binding
+0, checked by Vulkan readback (expected 32). No vector lanes, SCC consumers,
+branches, special registers, real descriptor ABI or external memory
+instructions are accepted. The result test is separate from the loading
+gate tests; pipeline creation precedes dispatch. This is not a production
+GFX10 backend. Cache impact FULL. CI pending.

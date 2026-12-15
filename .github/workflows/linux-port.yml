@@ -62,3 +62,6 @@ jobs:
           spirv-val --target-env vulkan1.0 "$out/translated.spv"
           TRANSLATED_SPV="$out/translated.spv" "$out/smoke" native_translated_empty_compute --exact --nocapture
           "$out/graphics" native_generated_mip_chain --exact --nocapture
+          cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/scalar.spv" scalar
+          spirv-val --target-env vulkan1.0 "$out/scalar.spv"
+          SCALAR_SPV="$out/scalar.spv" "$out/smoke" native_translated_scalar_compute --exact --nocapture

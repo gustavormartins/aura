@@ -130,3 +130,15 @@ fn native_translated_empty_compute() {
     pipelines.get_for_render(&1).unwrap().dispatch();
     eprintln!("Canonical synthetic GFX10 end program translated to SPIR-V and dispatched.");
 }
+
+unsafe extern "C" {
+    fn scalar_result_test(words: *const u32, bytes: usize, expected: u32) -> c_int;
+}
+#[test]
+fn native_translated_scalar_compute() {
+    let bytes = std::fs::read(std::env::var_os("SCALAR_SPV").expect("scalar module")).unwrap();
+    assert_eq!(bytes.len() % 4, 0);
+    let words: Vec<u32> = bytes.chunks_exact(4)
+        .map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
+    assert_eq!(unsafe { scalar_result_test(words.as_ptr(), std::mem::size_of_val(words.as_slice()), 32) }, 1);
+}

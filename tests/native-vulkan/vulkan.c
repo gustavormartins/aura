@@ -746,3 +746,99 @@ done:
     free(data);
     return ok;
 }
+
+/* Observable synthetic scalar ABI. A single storage-buffer word is written
+ * by the translated shader; all resources and pipeline precede dispatch. */
+int scalar_result_test(const uint32_t *words, size_t bytes, uint32_t expected) {
+    SmokeContext *c = smoke_open();
+    if (!c) return 0;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize charge = 0;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkShaderModule shader = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    int ok = 0;
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    if (vkCreateBuffer(c->device, &bi, NULL, &buffer) != VK_SUCCESS) goto done;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, buffer, &req);
+    uint32_t index;
+    if (!memory_type(c, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &index)) goto done;
+    VkMemoryAllocateInfo mi = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = index };
+    if (budget_allocate(c, &mi, &mem, &charge) != VK_SUCCESS ||
+        vkBindBufferMemory(c->device, buffer, mem, 0) != VK_SUCCESS) goto done;
+    void *mapped = NULL;
+    if (vkMapMemory(c->device, mem, 0, 4, 0, &mapped) != VK_SUCCESS) goto done;
+    uint32_t sentinel = UINT32_MAX;
+    memcpy(mapped, &sentinel, 4);
+    vkUnmapMemory(c->device, mem);
+    VkDescriptorSetLayoutBinding binding = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
+    VkDescriptorSetLayoutCreateInfo si = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1, .pBindings = &binding };
+    if (vkCreateDescriptorSetLayout(c->device, &si, NULL, &set_layout) != VK_SUCCESS) goto done;
+    VkPipelineLayoutCreateInfo li = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &set_layout };
+    if (vkCreatePipelineLayout(c->device, &li, NULL, &layout) != VK_SUCCESS) goto done;
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 };
+    VkDescriptorPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps };
+    if (vkCreateDescriptorPool(c->device, &pi, NULL, &pool) != VK_SUCCESS) goto done;
+    VkDescriptorSet set;
+    VkDescriptorSetAllocateInfo sai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &set_layout };
+    if (vkAllocateDescriptorSets(c->device, &sai, &set) != VK_SUCCESS) goto done;
+    VkDescriptorBufferInfo info = { .buffer = buffer, .offset = 0, .range = 4 };
+    VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &info };
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    VkShaderModuleCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = bytes, .pCode = words };
+    if (vkCreateShaderModule(c->device, &sci, NULL, &shader) != VK_SUCCESS) goto done;
+    VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = shader, .pName = "main" }, .layout = layout };
+    if (vkCreateComputePipelines(c->device, c->cache, 1, &ci, NULL, &pipeline) != VK_SUCCESS) goto done;
+    VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    if (vkAllocateCommandBuffers(c->device, &ai, &cb) != VK_SUCCESS) { cb = VK_NULL_HANDLE; goto done; }
+    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    if (vkBeginCommandBuffer(cb, &begin) != VK_SUCCESS) goto done;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    vkCmdDispatch(cb, 1, 1, 1);
+    VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &barrier, 0, NULL, 0, NULL);
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) goto done;
+    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    if (vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS ||
+        vkQueueWaitIdle(c->queue) != VK_SUCCESS) goto done;
+    if (vkMapMemory(c->device, mem, 0, 4, 0, &mapped) != VK_SUCCESS) goto done;
+    uint32_t result;
+    memcpy(&result, mapped, 4);
+    vkUnmapMemory(c->device, mem);
+    fprintf(stderr, "Translated scalar output: %u (expected %u)\n", result, expected);
+    ok = result == expected;
+done:
+    if (cb) vkFreeCommandBuffers(c->device, c->pool, 1, &cb);
+    if (pipeline) vkDestroyPipeline(c->device, pipeline, NULL);
+    if (shader) vkDestroyShaderModule(c->device, shader, NULL);
+    if (layout) vkDestroyPipelineLayout(c->device, layout, NULL);
+    if (pool) vkDestroyDescriptorPool(c->device, pool, NULL);
+    if (set_layout) vkDestroyDescriptorSetLayout(c->device, set_layout, NULL);
+    if (buffer) vkDestroyBuffer(c->device, buffer, NULL);
+    budget_free(c, mem, charge);
+    smoke_close(c);
+    return ok;
+}
