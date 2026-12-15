@@ -226,3 +226,13 @@ and dispatches it using the existing loading gate and Vulkan smoke backend.
 This is a tiny executable translation subset, not general shader support.
 The module and lib.rs are registered in sources(); conservative cache
 impact FULL. Existing DXIL translation algorithms are unchanged. CI pending.
+
+### Generated mip chain
+
+The synthetic Vulkan backend checks format blit/filter capability, uploads
+only a 4x4 base level, generates 2x2 and 1x1 levels with vkCmdBlitImage
+and explicit per-level barriers, then samples three LODs during 16 frames.
+The expected red values are 255, approximately 128 and 32 (one UNORM
+rounding unit tolerated on filtered levels). Existing precomputed mip
+tests remain. This is RGBA8 linear blit coverage, not a general mip
+streaming implementation. Cache impact NONE. CI pending.

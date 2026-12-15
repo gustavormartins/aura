@@ -205,6 +205,7 @@ typedef struct {
     VkDeviceMemory readback_mem;
     VkDeviceSize image_charge, readback_charge;
     Texture *texture;
+    int generated_mips;
     VkSampler sampler;
     VkDescriptorSetLayout set_layout;
     VkDescriptorPool descriptor_pool;
@@ -250,7 +251,7 @@ static VkResult texture_create(SmokeContext *c, uint32_t width, uint32_t height,
         .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
         .extent = { width, height, 1 }, .mipLevels = levels, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
     VkResult result = vkCreateImage(c->device, &ii, NULL, &t->image);
     if (result != VK_SUCCESS) goto fail;
@@ -282,7 +283,14 @@ fail:
 
 /* Upload a synthetic precomputed 4x4 / 2x2 / 1x1 mip chain.
  * Every level has a distinct exact RGBA color, including alpha. */
-static VkResult texture_upload_mips(SmokeContext *c, Texture *t) {
+static VkResult texture_upload_mips(SmokeContext *c, Texture *t, int generate) {
+    if (generate) {
+        VkFormatProperties props;
+        vkGetPhysicalDeviceFormatProperties(c->physical, VK_FORMAT_R8G8B8A8_UNORM, &props);
+        const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((props.optimalTilingFeatures & required) != required) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     VkBuffer staging = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkDeviceSize charge = 0;
@@ -316,6 +324,12 @@ static VkResult texture_upload_mips(SmokeContext *c, Texture *t) {
         p[i*4+1] = i >= 16 && i < 20 ? 255 : 0;
         p[i*4+2] = i == 20 ? 255 : 0;
         p[i*4+3] = 255;
+        if (generate) {
+            /* Only base level uploaded. Two red texels in the bottom-right
+             * quadrant: level 1 averages to 127/128, level 2 to ~32. */
+            p[i*4] = (i == 10 || i == 15) ? 255 : 0;
+            p[i*4+1] = p[i*4+2] = 0;
+        }
     }
     vkUnmapMemory(c->device, mem);
     VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -338,7 +352,35 @@ static VkResult texture_upload_mips(SmokeContext *c, Texture *t) {
         { .bufferOffset = 64, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1 }, .imageExtent = {2,2,1} },
         { .bufferOffset = 80, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 2, 0, 1 }, .imageExtent = {1,1,1} }
     };
-    vkCmdCopyBufferToImage(cb, staging, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 3, copies);
+    vkCmdCopyBufferToImage(cb, staging, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, generate ? 1 : 3, copies);
+    if (generate) {
+        for (uint32_t level = 1; level < 3; ++level) {
+            barrier.subresourceRange.baseMipLevel = level - 1;
+            barrier.subresourceRange.levelCount = 1;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, NULL, 0, NULL, 1, &barrier);
+            int32_t from = 4 >> (level - 1), to = 4 >> level;
+            VkImageBlit blit = {
+                .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1 },
+                .srcOffsets = {{0,0,0},{from,from,1}},
+                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 },
+                .dstOffsets = {{0,0,0},{to,to,1}} };
+            vkCmdBlitImage(cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                0, 0, NULL, 0, NULL, 1, &barrier);
+        }
+        barrier.subresourceRange.baseMipLevel = 2;
+        barrier.subresourceRange.levelCount = 1;
+    }
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -383,8 +425,9 @@ static Graphics *graphics_prepare_mode(SmokeContext *c, const uint32_t *vert, si
     VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
 
     if (sampled) {
+        g->generated_mips = sampled == 2;
         if (texture_create(c, 4, 4, 3, &g->texture) != VK_SUCCESS) goto fail;
-        if (texture_upload_mips(c, g->texture) != VK_SUCCESS) goto fail;
+        if (texture_upload_mips(c, g->texture, g->generated_mips) != VK_SUCCESS) goto fail;
         VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
             .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -523,6 +566,10 @@ Graphics *graphics_prepare_sampled(SmokeContext *c, const uint32_t *vert, size_t
     return graphics_prepare_mode(c, vert, vb, frag, fb, 1);
 }
 
+Graphics *graphics_prepare_generated(SmokeContext *c, const uint32_t *vert, size_t vb, const uint32_t *frag, size_t fb) {
+    return graphics_prepare_mode(c, vert, vb, frag, fb, 2);
+}
+
 int graphics_draw(SmokeContext *c, Graphics *g) {
     VkCommandBuffer cb;
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -565,7 +612,13 @@ int graphics_draw(SmokeContext *c, Graphics *g) {
             green = x >= 5 && x < 10 ? 255 : 0;
             blue = x >= 10 ? 255 : 0;
         }
-        if (p[i] != r || p[i+1] != green || p[i+2] != blue || p[i+3] != 255) {
+        int tolerance = 0;
+        if (g->generated_mips) {
+            r = x < 5 ? 255 : x < 10 ? 128 : 32;
+            green = blue = 0;
+            tolerance = x < 5 ? 0 : 1;
+        }
+        if (abs((int)p[i] - (int)r) > tolerance || p[i+1] != green || p[i+2] != blue || p[i+3] != 255) {
             fprintf(stderr, "Unexpected pixel %zu: %u,%u,%u,%u\n", i/4,
                     (unsigned)p[i], (unsigned)p[i+1], (unsigned)p[i+2], (unsigned)p[i+3]);
             ok = 0; break;

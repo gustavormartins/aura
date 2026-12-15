@@ -77,3 +77,25 @@ fn native_sampled_mip_chain() {
     assert_eq!(registry.prepare::<()>(&1, || panic!("interactive creation")), Err(PrepareError::NotLoading));
     eprintln!("Three uploaded mip levels sampled, 4096 RGBA pixels verified across 16 frames.");
 }
+
+unsafe extern "C" {
+    fn graphics_prepare_generated(c: *mut c_void, v: *const u32, vb: usize, f: *const u32, fb: usize) -> *mut c_void;
+}
+#[test]
+fn native_generated_mip_chain() {
+    let ctx = Context(NonNull::new(unsafe { smoke_open() }).expect("Vulkan initialization"));
+    let vert = spirv_input::decode(include_bytes!(env!("VERT_SPV"))).unwrap();
+    let frag = spirv_input::decode(include_bytes!(env!("SAMPLED_SPV"))).unwrap();
+    let mut registry = PreparedPipelines::new([1u32]);
+    registry.prepare(&1, || {
+        let g = unsafe { graphics_prepare_generated(ctx.0.as_ptr(), vert.as_ptr(), std::mem::size_of_val(vert.as_slice()),
+            frag.as_ptr(), std::mem::size_of_val(frag.as_slice())) };
+        NonNull::new(g).map(|p| Graphics(&ctx, p)).ok_or("generated mip preparation failed")
+    }).unwrap();
+    registry.enter_interactive().unwrap();
+    for _ in 0..16 {
+        let g = registry.get_for_render(&1).unwrap();
+        assert_eq!(unsafe { graphics_draw(g.0.0.as_ptr(), g.1.as_ptr()) }, 1);
+    }
+    eprintln!("Two GPU-command-generated mip levels, three sampled LODs, 4096 pixels checked with UNORM rounding tolerance.");
+}
