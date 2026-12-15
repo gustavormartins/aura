@@ -303,3 +303,12 @@ the vector fixture: low 16 lanes finish at 10, high 16 stay at 7.
 Branch regions cannot change EXEC or SCC, introduce uninitialized
 scalar values, nest or loop. Not general control-flow translation.
 Cache impact FULL. CI pending.
+
+### Conditional fixture correction
+
+CI run 49609318263 rejected the vector fixture: its branch words used
+the SOPC prefix instead of SOPP. Correct s_cbranch_scc1 encoding to
+0xbf85_0001. Added explicit decoder, structured SPIR-V opcode/phi counts
+and negative loop, nested branch and EXEC mutation tests. General loops
+and divergent control flow remain unsupported. Cache impact FULL.
+CI pending.

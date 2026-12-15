@@ -316,8 +316,8 @@ pub fn vector_fixture()->Vec<u8>{
     let vop2=|op:u32,src:u32|(op<<25)|src;
     [0x7e00_0287,0xbf06_8585,0x8500_8285,0xbefe_03ff,0x0000_ffff,
       vop2(0x25,0),vop2(0x1d,129),vop2(0x1b,191),vop2(0x1c,128),vop2(0x26,150),
-      0xbf05_0001,0x7e00_0280,
-      0xbf06_8285,0xbf05_0001,vop2(0x25,129),
+      0xbf85_0001,0x7e00_0280,
+      0xbf06_8285,0xbf85_0001,vop2(0x25,129),
       0xbf81_0000].iter().flat_map(|w|w.to_le_bytes()).collect()
 }
 
@@ -403,6 +403,39 @@ pub fn memory_fixture()->Vec<u8>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forward_scc_branches_emit_structured_phi() {
+        let code = vector_fixture();
+        let decoded = gfx10::decode(&code).unwrap();
+        assert_eq!(decoded.iter().filter(|i| i.name() == Some("s_cbranch_scc1")).count(), 2);
+        let words = translate_vector_compute(&code).expect("structured branch fixture");
+        let mut ops = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let count = (words[at] >> 16) as usize;
+            assert!(count > 0 && at + count <= words.len());
+            ops.push(words[at] & 0xffff);
+            at += count;
+        }
+        for opcode in [245, 247, 250] {
+            assert_eq!(ops.iter().filter(|&&o| o == opcode).count(), 2, "opcode {opcode}");
+        }
+    }
+
+    #[test]
+    fn unsupported_loop_and_exec_mutation_fail_closed() {
+        let bytes = |words: &[u32]| words.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<u8>>();
+        // SCC comparison, backward conditional branch, reachable end.
+        let loop_code = bytes(&[0xbf06_8585, 0xbf85_fffe, 0xbf81_0000]);
+        assert_eq!(gfx10::decode(&loop_code).unwrap()[1].name(), Some("s_cbranch_scc1"));
+        assert!(translate_vector_compute(&loop_code).is_err());
+        // Conditional skip over a write to EXEC: unsupported divergent mask.
+        let mask_code = bytes(&[0xbf06_8585, 0xbf85_0001, 0xbefe_0380, 0xbf81_0000]);
+        assert!(translate_vector_compute(&mask_code).is_err());
+        // Nested forward conditional skips are not supported.
+        let nested = bytes(&[0xbf06_8585, 0xbf85_0002, 0xbf85_0001, 0x7e00_0287, 0xbf81_0000]);
+        assert!(translate_vector_compute(&nested).is_err());
+    }
     #[test]
     fn memory_fixture_lowers_and_rejects_out_of_bounds_offset(){
         let code=memory_fixture();
