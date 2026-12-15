@@ -3,6 +3,8 @@
 mod loading_gate;
 #[path = "../../crates/larp-core/src/prepared_pipelines.rs"]
 mod prepared_pipelines;
+#[path = "../../crates/larp-core/src/spirv_input.rs"]
+mod spirv_input;
 use std::{ffi::{c_int, c_void}, ptr::NonNull};
 use loading_gate::{EnterError, PrepareError};
 use prepared_pipelines::PreparedPipelines;
@@ -21,17 +23,11 @@ struct Graphics<'a>(&'a Context, NonNull<c_void>);
 impl Drop for Graphics<'_> {
     fn drop(&mut self) { unsafe { graphics_destroy(self.0.0.as_ptr(), self.1.as_ptr()) } }
 }
-fn words(bytes: &[u8]) -> Vec<u32> {
-    assert_eq!(bytes.len() % 4, 0);
-    let v: Vec<_> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-    assert_eq!(v[0], 0x0723_0203);
-    v
-}
 #[test]
 fn native_offscreen_graphics() {
     let ctx = Context(NonNull::new(unsafe { smoke_open() }).expect("Vulkan initialization"));
-    let vert = words(include_bytes!(env!("VERT_SPV")));
-    let frag = words(include_bytes!(env!("FRAG_SPV")));
+    let vert = spirv_input::decode(include_bytes!(env!("VERT_SPV"))).unwrap();
+    let frag = spirv_input::decode(include_bytes!(env!("FRAG_SPV"))).unwrap();
     let mut registry = PreparedPipelines::new([1u32]);
     let mut creates = 0;
     assert_eq!(registry.enter_interactive(), Err(EnterError::PendingPipelines));
@@ -49,4 +45,12 @@ fn native_offscreen_graphics() {
     assert_eq!(registry.prepare::<()>(&1, || panic!("interactive creation")), Err(PrepareError::NotLoading));
     assert_eq!(creates, 1);
     eprintln!("16 offscreen frames, 4096 verified RGBA pixels, 1 graphics pipeline created before interactive mode.");
+}
+
+unsafe extern "C" {
+    fn texture_budget_test() -> c_int;
+}
+#[test]
+fn native_texture_budget() {
+    assert_eq!(unsafe { texture_budget_test() }, 1);
 }

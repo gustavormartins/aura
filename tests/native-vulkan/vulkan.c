@@ -13,11 +13,41 @@ typedef struct {
     VkQueue queue;
     VkCommandPool pool;
     VkPipelineLayout layout;
+    VkDeviceSize budget_limit, budget_used;
 } SmokeContext;
 
 typedef struct {
     VkPipeline pipeline;
 } SmokePipeline;
+
+
+/* Conservative synthetic memory budget: count explicit Vulkan allocations,
+ * including readback, not driver-internal allocations. Single-threaded. */
+#define SIMULATED_VRAM (UINT64_C(6) * 1024 * 1024 * 1024)
+
+static int reserve_bytes(SmokeContext *c, VkDeviceSize bytes) {
+    if (bytes > c->budget_limit - c->budget_used) return 0;
+    c->budget_used += bytes;
+    return 1;
+}
+
+static VkResult budget_allocate(SmokeContext *c, const VkMemoryAllocateInfo *info,
+                                VkDeviceMemory *out, VkDeviceSize *charged) {
+    if (!reserve_bytes(c, info->allocationSize)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    VkResult result = vkAllocateMemory(c->device, info, NULL, out);
+    if (result != VK_SUCCESS) {
+        c->budget_used -= info->allocationSize;
+        return result;
+    }
+    *charged = info->allocationSize;
+    return VK_SUCCESS;
+}
+
+static void budget_free(SmokeContext *c, VkDeviceMemory mem, VkDeviceSize charged) {
+    if (!mem) return;
+    vkFreeMemory(c->device, mem, NULL);
+    c->budget_used -= charged;
+}
 
 void smoke_close(SmokeContext *c) {
     if (!c) return;
@@ -34,6 +64,7 @@ void smoke_close(SmokeContext *c) {
 SmokeContext *smoke_open(void) {
     SmokeContext *c = calloc(1, sizeof *c);
     if (!c) return NULL;
+    c->budget_limit = SIMULATED_VRAM;
     VkPhysicalDevice *devices = NULL;
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "Blohsh native Vulkan smoke", .apiVersion = VK_API_VERSION_1_0 };
@@ -167,6 +198,7 @@ typedef struct {
     VkFramebuffer fb;
     VkBuffer readback;
     VkDeviceMemory readback_mem;
+    VkDeviceSize image_charge, readback_charge;
     VkPipeline pipeline;
 } Graphics;
 
@@ -188,9 +220,9 @@ void graphics_destroy(SmokeContext *c, Graphics *g) {
     if (g->pass) vkDestroyRenderPass(c->device, g->pass, NULL);
     if (g->view) vkDestroyImageView(c->device, g->view, NULL);
     if (g->image) vkDestroyImage(c->device, g->image, NULL);
-    if (g->image_mem) vkFreeMemory(c->device, g->image_mem, NULL);
+    budget_free(c, g->image_mem, g->image_charge);
     if (g->readback) vkDestroyBuffer(c->device, g->readback, NULL);
-    if (g->readback_mem) vkFreeMemory(c->device, g->readback_mem, NULL);
+    budget_free(c, g->readback_mem, g->readback_charge);
     free(g);
 }
 
@@ -212,7 +244,7 @@ Graphics *graphics_prepare(SmokeContext *c, const uint32_t *vert, size_t vert_by
     if (!memory_type(c, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &index)) goto fail;
     VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = index };
-    if (vkAllocateMemory(c->device, &alloc, NULL, &g->image_mem) != VK_SUCCESS) goto fail;
+    if (budget_allocate(c, &alloc, &g->image_mem, &g->image_charge) != VK_SUCCESS) goto fail;
     if (vkBindImageMemory(c->device, g->image, g->image_mem, 0) != VK_SUCCESS) goto fail;
     VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = g->image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = image.format,
@@ -227,7 +259,7 @@ Graphics *graphics_prepare(SmokeContext *c, const uint32_t *vert, size_t vert_by
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &index)) goto fail;
     alloc.allocationSize = req.size;
     alloc.memoryTypeIndex = index;
-    if (vkAllocateMemory(c->device, &alloc, NULL, &g->readback_mem) != VK_SUCCESS) goto fail;
+    if (budget_allocate(c, &alloc, &g->readback_mem, &g->readback_charge) != VK_SUCCESS) goto fail;
     if (vkBindBufferMemory(c->device, g->readback, g->readback_mem, 0) != VK_SUCCESS) goto fail;
 
     VkAttachmentDescription attachment = { .format = image.format, .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -340,5 +372,101 @@ int graphics_draw(SmokeContext *c, Graphics *g) {
     vkUnmapMemory(c->device, g->readback_mem);
 done:
     vkFreeCommandBuffers(c->device, c->pool, 1, &cb);
+    return ok;
+}
+
+/* Texture ownership: allocate/bind a sampled RGBA8 image and create its
+ * view. Upload, sampling, mip generation and streaming are future work. */
+typedef struct {
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView view;
+    VkDeviceSize charge;
+} Texture;
+
+static void texture_destroy(SmokeContext *c, Texture *t) {
+    if (!t) return;
+    if (t->view) vkDestroyImageView(c->device, t->view, NULL);
+    if (t->image) vkDestroyImage(c->device, t->image, NULL);
+    budget_free(c, t->memory, t->charge);
+    free(t);
+}
+
+static VkResult texture_create(SmokeContext *c, uint32_t width, uint32_t height, Texture **out) {
+    *out = NULL;
+    if (!width || !height) return VK_ERROR_INITIALIZATION_FAILED;
+    Texture *t = calloc(1, sizeof *t);
+    if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkImageCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = { width, height, 1 }, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+    VkResult result = vkCreateImage(c->device, &ii, NULL, &t->image);
+    if (result != VK_SUCCESS) goto fail;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(c->device, t->image, &req);
+    uint32_t index;
+    if (!memory_type(c, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &index)) {
+        result = VK_ERROR_FEATURE_NOT_PRESENT;
+        goto fail;
+    }
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = index };
+    result = budget_allocate(c, &ai, &t->memory, &t->charge);
+    if (result != VK_SUCCESS) goto fail;
+    result = vkBindImageMemory(c->device, t->image, t->memory, 0);
+    if (result != VK_SUCCESS) goto fail;
+    VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = t->image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ii.format,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    result = vkCreateImageView(c->device, &vi, NULL, &t->view);
+    if (result != VK_SUCCESS) goto fail;
+    *out = t;
+    return VK_SUCCESS;
+fail:
+    texture_destroy(c, t);
+    return result;
+}
+
+/* Test real small allocations and simulate the boundary without allocating
+ * six GiB of host RAM. The test reservation is accounting only. */
+int texture_budget_test(void) {
+    SmokeContext *c = smoke_open();
+    if (!c) return 0;
+    Texture *a = NULL, *b = NULL;
+    VkDeviceSize simulated = 0;
+    int ok = 0;
+    if (c->budget_limit != SIMULATED_VRAM || c->budget_used != 0) goto done;
+    if (texture_create(c, 64, 64, &a) != VK_SUCCESS || !a || !a->charge) goto done;
+    VkDeviceSize first = a->charge;
+    if (c->budget_used != first) goto done;
+    if (texture_create(c, 64, 64, &b) != VK_SUCCESS || !b) goto done;
+    if (c->budget_used != first + b->charge) goto done;
+    texture_destroy(c, b); b = NULL;
+    if (c->budget_used != first) goto done;
+    simulated = c->budget_limit - c->budget_used;
+    if (!reserve_bytes(c, simulated)) { simulated = 0; goto done; }
+    if (c->budget_used != SIMULATED_VRAM) goto done;
+    if (reserve_bytes(c, 1)) goto done;
+    if (texture_create(c, 64, 64, &b) != VK_ERROR_OUT_OF_DEVICE_MEMORY || b) goto done;
+    if (c->budget_used != SIMULATED_VRAM) goto done;
+    c->budget_used -= simulated; simulated = 0;
+    texture_destroy(c, a); a = NULL;
+    if (c->budget_used != 0) goto done;
+    if (texture_create(c, 64, 64, &a) != VK_SUCCESS) goto done;
+    texture_destroy(c, a); a = NULL;
+    if (c->budget_used != 0) goto done;
+    if (reserve_bytes(c, UINT64_MAX)) goto done;
+    fprintf(stderr, "6 GiB synthetic budget: allocation, release, exhaustion and recovery passed; first texture charge=%llu bytes.\n",
+            (unsigned long long)first);
+    ok = 1;
+done:
+    if (simulated) c->budget_used -= simulated;
+    texture_destroy(c, a);
+    texture_destroy(c, b);
+    if (c->budget_used != 0) ok = 0;
+    smoke_close(c);
     return ok;
 }

@@ -49,5 +49,8 @@ jobs:
           "$out/smoke" native_vulkan_pipeline_gate --exact --nocapture
           glslangValidator -V --target-env vulkan1.0 -o "$out/vert.spv" tests/native-vulkan/offscreen.vert
           glslangValidator -V --target-env vulkan1.0 -o "$out/frag.spv" tests/native-vulkan/offscreen.frag
+          spirv-val --target-env vulkan1.0 "$out/vert.spv"
+          spirv-val --target-env vulkan1.0 "$out/frag.spv"
           VERT_SPV="$out/vert.spv" FRAG_SPV="$out/frag.spv" rustc +1.98.1 --edition=2024 --test tests/native-vulkan/graphics.rs -L "native=$out" -l static=smoke -l vulkan -o "$out/graphics"
           "$out/graphics" native_offscreen_graphics --exact --nocapture
+          "$out/graphics" native_texture_budget --exact --nocapture

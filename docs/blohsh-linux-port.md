@@ -177,3 +177,17 @@ verify all 4,096 pixels against the exact expected RGBA color. Mesa software
 CI is the selected test environment; no GTX emulation or 6 GiB budget is
 implemented by this test. No swapchain, presentation, production renderer or
 performance claim. Cache impact: NONE. CI pending at publication.
+
+### Simulated 6 GiB budget and shader input boundary
+
+The Mesa smoke helper now charges explicit VkDeviceMemory allocations
+(including offscreen readback) using VkMemoryRequirements::size. Texture
+ownership creates and releases RGBA8 sampled images, memory and views.
+The test simulates exhaustion via a bookkeeping reservation, not 6 GiB
+of allocated RAM, then verifies actual small allocations, release,
+rejection at the limit, recovery and oversized requests. This is a
+single-threaded test allocator, not a production residency manager; driver
+internal allocation, texture upload/sampling and hardware limits are not
+covered. The separate core SPIR-V input decoder checks header structure,
+and CI uses spirv-val for the original synthetic graphics shaders. This
+does not translate console shaders. Cache impact: NONE. CI pending.

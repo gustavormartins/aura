@@ -15,6 +15,7 @@ pub mod pad;
 pub mod policy;
 pub mod prepared_pipelines;
 pub mod runinfo;
+pub mod spirv_input;
 pub mod switch;
 
 pub use config::Config;
