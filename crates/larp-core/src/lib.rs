@@ -13,6 +13,7 @@ pub mod loading_gate;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod prepared_pipelines;
 pub mod runinfo;
 pub mod switch;
 

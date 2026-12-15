@@ -125,3 +125,18 @@ the existing shader source fingerprint: conservatively classify cache
 impact as FULL and do not reuse incompatible old translations. Existing
 Windows host and validator implementations are retained. Linux CI and
 Windows regression validation are pending at publication.
+
+### Prepared pipeline registry prototype
+
+Linux shader CI at commit 9d6f847738d3f875a67ed7e9c0d0ba3c2acb486f
+(run 49591171112) completed successfully: 58 shader tests passed, four
+ignored, six matrix jobs passed. Windows and Vulkan hardware remain untested.
+
+The new `larp-core::prepared_pipelines` wraps LoadingGate with an owned
+registry of backend-returned handles. Rendering only looks up handles;
+preparation is restricted to loading. Five tests exercise synthetic handles,
+including 1,000 lookups without invoking the compiler, missing pipelines,
+backend errors and fresh sessions. The native renderer must still supply
+real driver objects, synchronize GPU work and validate persistent cache
+identity. No existing GPU path is modified by this prototype. Cache impact:
+NONE. New tests pending CI at publication.
