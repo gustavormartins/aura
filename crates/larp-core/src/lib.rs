@@ -9,6 +9,7 @@
 pub mod config;
 pub mod frame_pacing;
 pub mod i18n;
+pub mod loading_gate;
 pub mod logging;
 pub mod pad;
 pub mod policy;

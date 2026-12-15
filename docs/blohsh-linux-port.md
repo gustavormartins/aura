@@ -101,3 +101,15 @@ Existing AURA evidence: `distro/AURA/bin/launch-aura.ps1` sets
 `LARP_PIPELINE_WAIT_MS=12`; `larp-gpu/src/pipeline/manifest.rs` recognizes
 preload and runtime wait settings. This does not guarantee the new constraint.
 No runtime behavior or cache keys changed in this documentation commit.
+
+### Readiness gate prototype
+
+`larp-core/src/loading_gate.rs` implements a synchronous, platform-neutral
+manifest gate for synthetic renderer validation. Preparation callbacks are
+allowed only in Loading; complete manifests may enter Interactive; unknown
+interactive keys return to Loading; a preparation error fails the session.
+Seven unit tests cover readiness, duplicate and unknown keys, callback
+exclusion, misses, failures and fresh-session cache verification requirements.
+This is not wired to the existing GPU engine, does not validate cache blobs,
+and does not yet enforce actual driver behavior or parallel worker lifecycle.
+Native backend integration must provide those guarantees. Cache impact: NONE.
