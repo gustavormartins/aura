@@ -151,3 +151,18 @@ three no-op compute dispatches and verifies a miss returns to loading.
 No runtime/game assets or binaries are committed. No new Cargo dependencies,
 cache keys or production engine modifications. This is compute smoke coverage,
 not a graphics renderer or hardware performance test. CI pending at publication.
+
+### GTX 1660 SUPER hardware validation
+
+Mesa smoke passed in run 49592347841: llvmpipe, two creations, 1000
+lookups, three dispatches, seven CI jobs successful. No physical GPU was
+used. For an independent disposable NVIDIA Linux machine, install the
+Vulkan loader/development headers, NVIDIA driver and graphics libraries,
+glslangValidator, C compiler/binutils and Rust 1.98.1. From a reviewed
+checkout run `bash tests/native-vulkan/run-1660-super.sh`. The test requires
+a Vulkan-visible NVIDIA discrete GTX 1660 SUPER; no software fallback can
+satisfy that selection. It prints device/driver identity and local heaps.
+The script unsets ICD overrides and performs no downloads or installations.
+Do not register a persistent personal runner to the public repository.
+Hardware execution is pending; no rental has been made. The smoke workload
+is not an FPS or performance benchmark. Cache impact: NONE.

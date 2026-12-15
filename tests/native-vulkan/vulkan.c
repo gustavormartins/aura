@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 typedef struct {
     VkInstance instance;
@@ -45,7 +46,14 @@ SmokeContext *smoke_open(void) {
     if (vkEnumeratePhysicalDevices(c->instance, &count, devices) != VK_SUCCESS) goto fail;
     VkPhysicalDevice chosen = VK_NULL_HANDLE;
     uint32_t family = 0;
+    const char *expected = getenv("SMOKE_REQUIRE_1660_SUPER");
+    const int strict = expected && strcmp(expected, "1") == 0;
     for (uint32_t i = 0; i < count && !chosen; ++i) {
+        VkPhysicalDeviceProperties candidate;
+        vkGetPhysicalDeviceProperties(devices[i], &candidate);
+        if (strict && (candidate.vendorID != 0x10de ||
+                       candidate.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+                       !strstr(candidate.deviceName, "GTX 1660 SUPER"))) continue;
         uint32_t n = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &n, NULL);
         if (!n) continue;
@@ -61,10 +69,24 @@ SmokeContext *smoke_open(void) {
     }
     free(devices);
     devices = NULL;
-    if (!chosen) goto fail;
+    if (!chosen) {
+        fprintf(stderr, "No matching Vulkan compute device%s\n", strict ? " (GTX 1660 SUPER required)" : "");
+        goto fail;
+    }
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(chosen, &props);
     fprintf(stderr, "Vulkan smoke device: %s\n", props.deviceName);
+    fprintf(stderr, "Vulkan vendor=%04x device=%04x driver=%u API=%u.%u.%u\n",
+            props.vendorID, props.deviceID, props.driverVersion,
+            VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
+            VK_VERSION_PATCH(props.apiVersion));
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(chosen, &memory);
+    for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+        if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            fprintf(stderr, "Device-local heap %u: %llu bytes\n", i,
+                    (unsigned long long)memory.memoryHeaps[i].size);
+    }
     float priority = 1.0f;
     VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority };
