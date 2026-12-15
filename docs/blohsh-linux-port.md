@@ -214,3 +214,15 @@ truncation. A cache import is not proof of a cache hit or faster compile;
 the driver can discard entries. This is not production cache storage
 (no untrusted input, atomic writes or concurrent writers). Existing
 Windows cache paths untouched. Cache impact: NONE. CI pending.
+
+### Experimental GFX10 to SPIR-V boundary
+
+A separate larp-shader module emits a minimal compute module for exactly
+the canonical synthetic s_endpgm word; existing GFX10 decoder and SSA IR
+are checked before emission. All other byte sequences fail explicitly.
+Local size 1x1x1 is synthetic, no resource or game stage ABI supported.
+CI emits the module through the Rust example, validates it with spirv-val
+and dispatches it using the existing loading gate and Vulkan smoke backend.
+This is a tiny executable translation subset, not general shader support.
+The module and lib.rs are registered in sources(); conservative cache
+impact FULL. Existing DXIL translation algorithms are unchanged. CI pending.

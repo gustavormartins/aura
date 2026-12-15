@@ -58,3 +58,6 @@ jobs:
           "$out/graphics" native_offscreen_graphics --exact --nocapture
           "$out/graphics" native_texture_budget --exact --nocapture
           "$out/graphics" native_sampled_mip_chain --exact --nocapture
+          cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/translated.spv"
+          spirv-val --target-env vulkan1.0 "$out/translated.spv"
+          TRANSLATED_SPV="$out/translated.spv" "$out/smoke" native_translated_empty_compute --exact --nocapture

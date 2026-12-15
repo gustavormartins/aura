@@ -16,6 +16,7 @@ pub mod ir;
 pub mod native;
 pub mod resource;
 pub mod spill;
+pub mod spirv;
 pub mod structure;
 
 pub use dxbc::{Container, FourCC, Part};
@@ -93,6 +94,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("native.rs"),
         include_str!("resource.rs"),
         include_str!("spill.rs"),
+        include_str!("spirv.rs"),
         include_str!("structure.rs"),
     ]
 }

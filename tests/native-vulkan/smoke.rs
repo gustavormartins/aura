@@ -115,3 +115,18 @@ fn native_pipeline_cache_roundtrip() {
     std::fs::remove_file(&path).unwrap();
     eprintln!("Vulkan cache persisted and reopened across device sessions; stale identity and truncated data rejected.");
 }
+
+#[test]
+fn native_translated_empty_compute() {
+    let ctx = Context(NonNull::new(unsafe { smoke_open() }).unwrap());
+    let path = std::env::var_os("TRANSLATED_SPV").expect("translated SPIR-V path");
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes.len() % 4, 0);
+    let words: Vec<u32> = bytes.chunks_exact(4)
+        .map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
+    let mut pipelines = PreparedPipelines::new([1u32]);
+    pipelines.prepare(&1, || ctx.prepare(&words)).unwrap();
+    pipelines.enter_interactive().unwrap();
+    pipelines.get_for_render(&1).unwrap().dispatch();
+    eprintln!("Canonical synthetic GFX10 end program translated to SPIR-V and dispatched.");
+}
