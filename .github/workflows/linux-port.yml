@@ -69,3 +69,35 @@ jobs:
           cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/vector.spv" vector
           spirv-val --target-env vulkan1.0 "$out/vector.spv"
           VECTOR_SPV="$out/vector.spv" "$out/smoke" native_translated_vector_compute --exact --nocapture
+  wayland-vulkan-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install compositor and Vulkan dependencies
+        run: |
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y --no-install-recommends weston libsdl2-dev libvulkan-dev mesa-vulkan-drivers
+      - name: Present one native Wayland frame
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          export XDG_RUNTIME_DIR="$out/runtime"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          export WAYLAND_DISPLAY=wayland-test SDL_VIDEODRIVER=wayland
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          weston --backend=headless-backend.so --use-pixman --socket="$WAYLAND_DISPLAY" --idle-time=0 --width=128 --height=128 --log="$out/weston.log" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; cat "$out/weston.log" || true; rm -rf "$out"' EXIT
+          for i in {1..50}; do
+            test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break
+            kill -0 "$pid"
+            sleep 0.2
+          done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+          cc -std=c11 -Wall -Wextra -Werror tests/native-vulkan/wayland.c $(pkg-config --cflags --libs sdl2 vulkan) -o "$out/wsi"
+          timeout 30 "$out/wsi"

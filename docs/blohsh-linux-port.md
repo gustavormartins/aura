@@ -272,3 +272,15 @@ The synthetic output buffer verifies 32 values via Vulkan; no assumption
 about real host subgroup size, no branch, memory-opcode, cross-lane, or
 console ABI support. The existing scalar converter is unchanged.
 Cache impact FULL for shader sources. CI pending.
+
+### Native Wayland WSI probe and hardware suite
+
+An independent SDL2 Wayland-only probe creates a Vulkan surface, selects
+a graphics/present queue, creates a FIFO swapchain, acquires an image,
+clears and presents one frame. CI runs it against headless Weston with
+Lavapipe. Not a production renderer, resize/recovery or timing test.
+The strict GTX 1660 SUPER script now runs all synthetic native Vulkan
+tests and optionally WSI under an existing Wayland session; it requires
+the physical GPU, Vulkan development tools, spirv-val, SDL2 development
+headers for WSI and Cargo dependencies. No hardware run was performed.
+Cache impact NONE. CI pending.
