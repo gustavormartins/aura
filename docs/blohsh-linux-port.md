@@ -201,3 +201,16 @@ verify 4096 pixels exactly. All pipeline, texture and descriptor setup is
 during loading. This tests explicit mip upload and selection, not runtime
 mipmap generation, streaming or game-derived assets. Cache impact: NONE.
 CI pending at publication.
+
+### Persistent Vulkan pipeline cache smoke
+
+The test backend now supplies VkPipelineCache to compute and graphics
+creation. A private temporary file stores the Vulkan payload with an outer
+schema/vendor/device/driver/API/cache UUID identity. The loader bounds
+payload size and checks the Vulkan version-one header before import.
+A two-device-session test exports/imports the cache, recreates usable
+pipelines while loading, rejects changed identity/header bytes and
+truncation. A cache import is not proof of a cache hit or faster compile;
+the driver can discard entries. This is not production cache storage
+(no untrusted input, atomic writes or concurrent writers). Existing
+Windows cache paths untouched. Cache impact: NONE. CI pending.

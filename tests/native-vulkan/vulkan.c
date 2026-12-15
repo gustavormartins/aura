@@ -13,6 +13,7 @@ typedef struct {
     VkQueue queue;
     VkCommandPool pool;
     VkPipelineLayout layout;
+    VkPipelineCache cache;
     VkDeviceSize budget_limit, budget_used;
 } SmokeContext;
 
@@ -53,6 +54,7 @@ void smoke_close(SmokeContext *c) {
     if (!c) return;
     if (c->device) {
         (void)vkDeviceWaitIdle(c->device);
+        if (c->cache) vkDestroyPipelineCache(c->device, c->cache, NULL);
         if (c->layout) vkDestroyPipelineLayout(c->device, c->layout, NULL);
         if (c->pool) vkDestroyCommandPool(c->device, c->pool, NULL);
         vkDestroyDevice(c->device, NULL);
@@ -133,6 +135,8 @@ SmokeContext *smoke_open(void) {
     if (vkCreateCommandPool(c->device, &pi, NULL, &c->pool) != VK_SUCCESS) goto fail;
     VkPipelineLayoutCreateInfo li = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     if (vkCreatePipelineLayout(c->device, &li, NULL, &c->layout) != VK_SUCCESS) goto fail;
+    VkPipelineCacheCreateInfo cache = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    if (vkCreatePipelineCache(c->device, &cache, NULL, &c->cache) != VK_SUCCESS) goto fail;
     return c;
 fail:
     free(devices);
@@ -153,7 +157,7 @@ SmokePipeline *smoke_prepare(SmokeContext *c, const uint32_t *words, size_t byte
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main" },
         .layout = c->layout };
-    VkResult result = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, NULL, &p->pipeline);
+    VkResult result = vkCreateComputePipelines(c->device, c->cache, 1, &ci, NULL, &p->pipeline);
     vkDestroyShaderModule(c->device, shader, NULL);
     if (result != VK_SUCCESS || !p->pipeline) {
         if (p->pipeline) vkDestroyPipeline(c->device, p->pipeline, NULL);
@@ -500,7 +504,7 @@ static Graphics *graphics_prepare_mode(SmokeContext *c, const uint32_t *vert, si
         .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &raster,
         .pMultisampleState = &ms, .pColorBlendState = &blend,
         .layout = g->sampled_layout ? g->sampled_layout : c->layout, .renderPass = g->pass, .subpass = 0 };
-    if (vkCreateGraphicsPipelines(c->device, VK_NULL_HANDLE, 1, &pipeline, NULL, &g->pipeline) != VK_SUCCESS) goto fail;
+    if (vkCreateGraphicsPipelines(c->device, c->cache, 1, &pipeline, NULL, &g->pipeline) != VK_SUCCESS) goto fail;
     vkDestroyShaderModule(c->device, fs, NULL);
     vkDestroyShaderModule(c->device, vs, NULL);
     return g;
@@ -611,5 +615,81 @@ done:
     texture_destroy(c, b);
     if (c->budget_used != 0) ok = 0;
     smoke_close(c);
+    return ok;
+}
+
+/* Experimental, private test-cache file. Native-endian Vulkan payload and
+ * explicit outer identity; never import blobs from untrusted sources.
+ * This is not a production cache directory, locking or crash-safe writer. */
+enum { CACHE_MAX = 16 * 1024 * 1024, CACHE_HEADER = 40 };
+static void cache_identity(SmokeContext *c, unsigned char out[CACHE_HEADER]) {
+    VkPhysicalDeviceProperties p;
+    vkGetPhysicalDeviceProperties(c->physical, &p);
+    const uint32_t fields[6] = { 0x424c5043, 1, p.vendorID, p.deviceID, p.driverVersion, p.apiVersion };
+    memcpy(out, fields, sizeof fields);
+    memcpy(out + sizeof fields, p.pipelineCacheUUID, VK_UUID_SIZE);
+}
+
+static int valid_vulkan_cache_header(SmokeContext *c, const unsigned char *data, size_t size) {
+    /* Vulkan's version-one cache header is encoded little-endian. */
+    if (size < 32) return 0;
+    uint32_t v[4] = {0};
+    for (size_t i = 0; i < 4; ++i)
+        for (size_t j = 0; j < 4; ++j) v[i] |= (uint32_t)data[i*4+j] << (8*j);
+    VkPhysicalDeviceProperties p;
+    vkGetPhysicalDeviceProperties(c->physical, &p);
+    return v[0] == 32 && v[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           v[2] == p.vendorID && v[3] == p.deviceID &&
+           memcmp(data + 16, p.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+}
+
+int smoke_cache_save(SmokeContext *c, const char *path) {
+    size_t n = 0;
+    if (vkGetPipelineCacheData(c->device, c->cache, &n, NULL) != VK_SUCCESS ||
+        n < 32 || n > CACHE_MAX) return 0;
+    unsigned char *data = malloc(n);
+    if (!data) return 0;
+    int ok = 0;
+    if (vkGetPipelineCacheData(c->device, c->cache, &n, data) != VK_SUCCESS ||
+        !valid_vulkan_cache_header(c, data, n)) goto done;
+    unsigned char header[CACHE_HEADER];
+    cache_identity(c, header);
+    FILE *f = fopen(path, "wb");
+    if (!f) goto done;
+    ok = fwrite(header, 1, sizeof header, f) == sizeof header &&
+         fwrite(data, 1, n, f) == n;
+    if (fclose(f) != 0) ok = 0;
+done:
+    free(data);
+    return ok;
+}
+
+int smoke_cache_load(SmokeContext *c, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    int ok = 0;
+    unsigned char expected[CACHE_HEADER], actual[CACHE_HEADER];
+    unsigned char *data = NULL;
+    cache_identity(c, expected);
+    if (fread(actual, 1, sizeof actual, f) != sizeof actual ||
+        memcmp(expected, actual, sizeof expected)) goto done;
+    if (fseek(f, 0, SEEK_END) != 0) goto done;
+    long length = ftell(f);
+    if (length < CACHE_HEADER + 32 || length > CACHE_HEADER + CACHE_MAX) goto done;
+    if (fseek(f, CACHE_HEADER, SEEK_SET) != 0) goto done;
+    size_t n = (size_t)length - CACHE_HEADER;
+    data = malloc(n);
+    if (!data) goto done;
+    if (fread(data, 1, n, f) != n || !valid_vulkan_cache_header(c, data, n)) goto done;
+    VkPipelineCacheCreateInfo info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .initialDataSize = n, .pInitialData = data };
+    VkPipelineCache loaded = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(c->device, &info, NULL, &loaded) != VK_SUCCESS) goto done;
+    vkDestroyPipelineCache(c->device, c->cache, NULL);
+    c->cache = loaded;
+    ok = 1;
+done:
+    fclose(f);
+    free(data);
     return ok;
 }

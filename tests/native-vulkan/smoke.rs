@@ -68,3 +68,50 @@ fn native_vulkan_pipeline_gate() {
     assert_eq!(creates, 2);
     eprintln!("Two Vulkan pipeline creations during loading; 1000 lookups and three successful dispatches.");
 }
+
+unsafe extern "C" {
+    fn smoke_cache_save(ctx: *mut c_void, path: *const std::ffi::c_char) -> c_int;
+    fn smoke_cache_load(ctx: *mut c_void, path: *const std::ffi::c_char) -> c_int;
+}
+#[test]
+fn native_pipeline_cache_roundtrip() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let dir = std::path::PathBuf::from(std::env::var_os("SMOKE_CACHE_DIR").expect("private test cache directory"));
+    let path = dir.join("pipeline.bin");
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let bytes = include_bytes!(env!("SMOKE_SPV"));
+    let words: Vec<u32> = bytes.chunks_exact(4)
+        .map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
+    {
+        let ctx = Context(NonNull::new(unsafe { smoke_open() }).unwrap());
+        assert_eq!(unsafe { smoke_cache_load(ctx.0.as_ptr(), name.as_ptr()) }, 0);
+        let mut pipelines = PreparedPipelines::new([1u32]);
+        pipelines.prepare(&1, || ctx.prepare(&words)).unwrap();
+        pipelines.enter_interactive().unwrap();
+        pipelines.get_for_render(&1).unwrap().dispatch();
+        assert_eq!(unsafe { smoke_cache_save(ctx.0.as_ptr(), name.as_ptr()) }, 1);
+    }
+    {
+        let ctx = Context(NonNull::new(unsafe { smoke_open() }).unwrap());
+        assert_eq!(unsafe { smoke_cache_load(ctx.0.as_ptr(), name.as_ptr()) }, 1);
+        let mut pipelines = PreparedPipelines::new([1u32]);
+        assert_eq!(pipelines.progress(), (0, 1));
+        assert_eq!(pipelines.enter_interactive(), Err(EnterError::PendingPipelines));
+        pipelines.prepare(&1, || ctx.prepare(&words)).unwrap();
+        pipelines.enter_interactive().unwrap();
+        pipelines.get_for_render(&1).unwrap().dispatch();
+    }
+    let original = std::fs::read(&path).unwrap();
+    assert!(original.len() >= 72);
+    let ctx = Context(NonNull::new(unsafe { smoke_open() }).unwrap());
+    for offset in [0, 8, 12, 16, 24, 40, 56] {
+        let mut wrong = original.clone();
+        wrong[offset] ^= 1;
+        std::fs::write(&path, wrong).unwrap();
+        assert_eq!(unsafe { smoke_cache_load(ctx.0.as_ptr(), name.as_ptr()) }, 0, "offset {offset}");
+    }
+    std::fs::write(&path, &original[..41]).unwrap();
+    assert_eq!(unsafe { smoke_cache_load(ctx.0.as_ptr(), name.as_ptr()) }, 0);
+    std::fs::remove_file(&path).unwrap();
+    eprintln!("Vulkan cache persisted and reopened across device sessions; stale identity and truncated data rejected.");
+}
