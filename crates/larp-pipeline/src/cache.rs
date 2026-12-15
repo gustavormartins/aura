@@ -322,6 +322,42 @@ mod tests {
     }
 
     #[test]
+    fn native_shader_preparation_is_cached_and_loading_gated() {
+        use crate::native_shader::{prepare_scalar_pipeline, shader_key, SyntheticScalarSpirv};
+        use larp_core::loading_gate::PrepareError;
+        use larp_core::prepared_pipelines::PreparedPipelines;
+        let dir = TestDir::new();
+        let code = larp_shader::spirv::scalar_fixture();
+        let key = shader_key(&code);
+        let mut first = PreparedPipelines::new([key.clone()]);
+        let mut calls = 0;
+        prepare_scalar_pipeline(&dir.0, &mut first, &key, &code, |words| {
+            calls += 1;
+            assert_eq!(words[0], 0x0723_0203);
+            Ok(words.len())
+        }).unwrap();
+        let path = dir.0.path_for(&CacheKey::new(&SyntheticScalarSpirv, &code));
+        assert!(path.is_file());
+        first.enter_interactive().unwrap();
+        assert!(*first.get_for_render(&key).unwrap() > 5);
+        assert!(matches!(
+            prepare_scalar_pipeline(&dir.0, &mut first, &key, &code, |_| panic!("interactive preparation")),
+            Err(PrepareError::NotLoading)
+        ));
+        assert_eq!(calls, 1);
+        let mut second = PreparedPipelines::new([key.clone()]);
+        prepare_scalar_pipeline(&dir.0, &mut second, &key, &code, |words| Ok(words.len())).unwrap();
+        second.enter_interactive().unwrap();
+        assert_eq!(second.get_for_render(&key), first.get_for_render(&key));
+        std::fs::write(path, b"corrupt").unwrap();
+        let mut third = PreparedPipelines::<String, usize>::new([key.clone()]);
+        assert!(matches!(
+            prepare_scalar_pipeline(&dir.0, &mut third, &key, &code, |_| panic!("corrupt shader")),
+            Err(PrepareError::Backend(_))
+        ));
+    }
+
+    #[test]
     fn failed_conversion_can_be_retried() {
         let dir = TestDir::new();
         let calls = AtomicUsize::new(0);

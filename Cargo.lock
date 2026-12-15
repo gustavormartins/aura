@@ -323,6 +323,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "larp-core",
+ "larp-shader",
  "larp-tracy",
  "tracing",
 ]

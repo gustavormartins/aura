@@ -30,8 +30,9 @@ jobs:
           persist-credentials: false
       - name: Install Linux Vulkan test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers glslang-tools
+          test -f /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers glslang-tools
       - name: Select pinned Rust toolchain
         run: rustup toolchain install 1.98.1 --profile minimal
       - name: Build and run synthetic Vulkan smoke test

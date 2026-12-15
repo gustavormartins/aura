@@ -247,3 +247,17 @@ branches, special registers, real descriptor ABI or external memory
 instructions are accepted. The result test is separate from the loading
 gate tests; pipeline creation precedes dispatch. This is not a production
 GFX10 backend. Cache impact FULL. CI pending.
+
+### Native preparation integration boundary
+
+larp-pipeline now provides a versioned synthetic scalar SPIR-V converter
+and a reusable loading-gated preparation API using the existing
+content-addressed Cache and PreparedPipelines. The caller must supply
+a full pipeline identity and a backend validating SPIR-V and creating
+usable handles. Tests cover cold/warm sessions, interactive rejection
+and corrupt header failure. No production D3D12 or native renderer call
+site is switched; console ABI, loader and HLE integration remain pending.
+CI restricts apt to Ubuntu sources after the Microsoft mirror returned
+403 in run 49607279834; signature checks remain enabled.
+Cache impact NONE for existing DXIL, new separate scalar converter v1.
+CI pending.
