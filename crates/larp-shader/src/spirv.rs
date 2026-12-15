@@ -151,9 +151,142 @@ pub fn scalar_fixture() -> Vec<u8> {
         .iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
+
+/// Synthetic wave32 ABI: one local invocation per lane, VGPRs initially
+/// zero, EXEC initially all active. No cross-lane or real console ABI.
+pub fn translate_vector_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
+    use crate::gfx10::{Encoding, Fields, Operand, Valu};
+    if code.is_empty() || code.len() > 4096 { return Err(unsupported()); }
+    let decoded = gfx10::decode(code)?;
+    let mut offset=0;
+    for i in &decoded {
+        if i.offset!=offset { return Err(unsupported()); }
+        offset+=i.words.len()*4;
+    }
+    if offset!=code.len() || decoded.last().map(|i|i.words.as_slice())!=Some(&[0xBF81_0000][..]) {
+        return Err(unsupported());
+    }
+    fn constant(v:u32,n:&mut u32,d:&mut Vec<u32>)->u32 {
+        let id=*n; *n+=1; op(d,43,&[2,id,v]); id
+    }
+    fn emit(b:&mut Vec<u32>,n:&mut u32,opcode:u16,ty:u32,args:&[u32])->u32 {
+        let id=*n; *n+=1;
+        let mut a=vec![ty,id]; a.extend_from_slice(args); op(b,opcode,&a); id
+    }
+    fn imm(o:Operand)->Option<u32> {
+        match o {
+            Operand::Const(c @ 128..=192)=>Some(u32::from(c-128)),
+            Operand::Const(c @ 193..=208)=>Some(0u32.wrapping_sub(u32::from(c-192))),
+            Operand::Literal(v)=>Some(v),
+            _=>None,
+        }
+    }
+    let mut n=22; let mut d=Vec::new(); let mut b=Vec::new();
+    let zero=constant(0,&mut n,&mut d);
+    let one=constant(1,&mut n,&mut d);
+    let length=constant(32,&mut n,&mut d);
+    let mut vg=[zero;256]; let mut sg=[None;106]; let mut scc=None;
+    let mut mask=u32::MAX;
+    let lane=emit(&mut b,&mut n,61,2,&[14]);
+    let lane_bit=emit(&mut b,&mut n,196,2,&[one,lane]);
+    for i in &decoded[..decoded.len()-1] {
+        let name=i.name().ok_or_else(unsupported)?;
+        if name=="s_nop" { continue; }
+        match i.fields(false) {
+            Fields::Sop {dst,src,imm:None}=>{
+                if name=="s_mov_b32" && dst==Some(Operand::Scalar{code:126,dwords:1}) {
+                    if src.len()!=1 { return Err(unsupported()); }
+                    mask=imm(src[0]).ok_or_else(unsupported)?; continue;
+                }
+                let mut a=Vec::new();
+                for o in src {
+                    a.push(match o {
+                        Operand::Scalar{code,dwords:1} if code<106=>sg[code as usize].ok_or_else(unsupported)?,
+                        other=>constant(imm(other).ok_or_else(unsupported)?,&mut n,&mut d),
+                    });
+                }
+                if dst.is_none() {
+                    let opcode=match name {
+                        "s_cmp_eq_u32"=>170,"s_cmp_lg_u32"=>171,"s_cmp_gt_u32"=>172,
+                        "s_cmp_ge_u32"=>174,"s_cmp_lt_u32"=>176,"s_cmp_le_u32"=>178,
+                        _=>return Err(unsupported()),
+                    };
+                    if a.len()!=2 {return Err(unsupported());}
+                    scc=Some(emit(&mut b,&mut n,opcode,3,&a)); continue;
+                }
+                let Some(Operand::Scalar{code,dwords:1})=dst else {return Err(unsupported());};
+                if code>=106 {return Err(unsupported());}
+                sg[code as usize]=Some(match (name,a.as_slice()) {
+                    ("s_mov_b32",[v])=>*v,
+                    ("s_cselect_b32",[x,y])=>emit(&mut b,&mut n,169,2,&[scc.ok_or_else(unsupported)?,*x,*y]),
+                    _=>return Err(unsupported()),
+                });
+            }
+            Fields::Valu(v)=>{
+                if !matches!(i.encoding,Encoding::Vop1|Encoding::Vop2){return Err(unsupported());}
+                let Valu{dst:Some(Operand::Vector{reg,dwords:1}),src,carry:None,neg:0,abs:0,neg_hi:0,
+                    opsel:0,opsel_hi:0,clamp:false,omod:0,sdwa:None,dpp:None}=v else {return Err(unsupported());};
+                let mut a=Vec::new();
+                for o in src {
+                    a.push(match o {
+                        Operand::Vector{reg,dwords:1}=>vg[reg as usize],
+                        Operand::Scalar{code,dwords:1} if code<106=>sg[code as usize].ok_or_else(unsupported)?,
+                        other=>constant(imm(other).ok_or_else(unsupported)?,&mut n,&mut d),
+                    });
+                }
+                let value=match (name,a.as_slice()){
+                    ("v_mov_b32",[x])=>*x,
+                    (name,[x,y])=>{
+                        let opcode=match name {
+                            "v_add_nc_u32"=>128,"v_sub_nc_u32"=>130,
+                            "v_and_b32"=>199,"v_or_b32"=>197,"v_xor_b32"=>198,
+                            _=>return Err(unsupported()),
+                        };
+                        emit(&mut b,&mut n,opcode,2,&[*x,*y])
+                    }
+                    _=>return Err(unsupported()),
+                };
+                if mask==u32::MAX {vg[reg as usize]=value;} else {
+                    let m=constant(mask,&mut n,&mut d);
+                    let bit=emit(&mut b,&mut n,199,2,&[m,lane_bit]);
+                    let enabled=emit(&mut b,&mut n,171,3,&[bit,zero]);
+                    vg[reg as usize]=emit(&mut b,&mut n,169,2,&[enabled,value,vg[reg as usize]]);
+                }
+            }
+            _=>return Err(unsupported()),
+        }
+    }
+    let ptr=emit(&mut b,&mut n,65,8,&[13,zero,lane]); op(&mut b,62,&[ptr,vg[0]]);
+    let mut w=vec![0x0723_0203,0x0001_0000,0,n,0];
+    op(&mut w,17,&[1]);op(&mut w,14,&[0,1]);
+    op(&mut w,15,&[5,15,0x6e69_616d,0,14]);op(&mut w,16,&[15,17,32,1,1]);
+    op(&mut w,71,&[4,6,4]);op(&mut w,72,&[5,0,35,0]);op(&mut w,71,&[5,3]);
+    op(&mut w,71,&[13,34,0]);op(&mut w,71,&[13,33,0]);op(&mut w,71,&[14,11,29]);
+    op(&mut w,19,&[1]);op(&mut w,21,&[2,32,0]);op(&mut w,20,&[3]);w.extend(d);
+    op(&mut w,28,&[4,2,length]);op(&mut w,30,&[5,4]);op(&mut w,32,&[7,2,5]);
+    op(&mut w,32,&[8,2,2]);op(&mut w,32,&[9,1,2]);op(&mut w,33,&[10,1]);
+    op(&mut w,59,&[7,13,2]);op(&mut w,59,&[9,14,1]);
+    op(&mut w,54,&[1,15,0,10]);op(&mut w,248,&[16]);w.extend(b);op(&mut w,253,&[]);op(&mut w,56,&[]);
+    Ok(w)
+}
+/// Synthetic fixture: 16 active lanes end at 9, 16 inactive retain 7.
+pub fn vector_fixture()->Vec<u8>{
+    let vop2=|op:u32,src:u32|(op<<25)|src;
+    [0x7e00_0287,0xbf06_8585,0x8500_8285,0xbefe_03ff,0x0000_ffff,
+      vop2(0x25,0),vop2(0x1d,129),vop2(0x1b,191),vop2(0x1c,128),vop2(0x26,150),
+      0xbf80_0000,0xbf81_0000].iter().flat_map(|w|w.to_le_bytes()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn synthetic_vector_mask_and_scc() {
+        let code=vector_fixture();
+        assert!(translate_vector_compute(&code).is_ok());
+        let mut bad=code;bad.extend_from_slice(&[0;4]);
+        assert!(translate_vector_compute(&bad).is_err());
+    }
     #[test]
     fn scalar_ops_have_real_spirv_arithmetic() {
         let words = translate_scalar_compute(&scalar_fixture()).unwrap();
