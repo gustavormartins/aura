@@ -293,3 +293,13 @@ no cache modifiers or raw addresses. Unsupported addresses and operands
 are rejected. CI validates the emitted SPIR-V and checks 37 -> 42 with
 the input unchanged. No guest virtual address mapping, memory ordering,
 general memory opcodes or real console ABI. Cache impact FULL. CI pending.
+
+### Restricted structured SCC branches
+
+The synthetic wave32 emitter now supports a non-nested, forward
+conditional skip (s_cbranch_scc0/1) with structured SPIR-V selection
+and SSA phi merges. Both taken and fallthrough edges are checked by
+the vector fixture: low 16 lanes finish at 10, high 16 stay at 7.
+Branch regions cannot change EXEC or SCC, introduce uninitialized
+scalar values, nest or loop. Not general control-flow translation.
+Cache impact FULL. CI pending.

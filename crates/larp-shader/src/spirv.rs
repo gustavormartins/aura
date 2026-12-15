@@ -189,8 +189,50 @@ pub fn translate_vector_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
     let mut mask=u32::MAX;
     let lane=emit(&mut b,&mut n,61,2,&[14]);
     let lane_bit=emit(&mut b,&mut n,196,2,&[one,lane]);
-    for i in &decoded[..decoded.len()-1] {
+    struct Merge {
+        offset:usize, header:u32, label:u32, vg:[u32;256], sg:[Option<u32>;106],
+        scc:Option<u32>, mask:u32,
+    }
+    let mut pending:Option<Merge>=None;
+    let mut label=16;
+    for i in &decoded {
+        if pending.as_ref().is_some_and(|m|m.offset==i.offset) {
+            let m=pending.take().unwrap();
+            if m.mask!=mask||m.scc!=scc{return Err(unsupported());}
+            op(&mut b,249,&[m.label]);op(&mut b,248,&[m.label]);
+            for (new,old) in vg.iter_mut().zip(m.vg) {
+                if *new!=old {*new=emit(&mut b,&mut n,245,2,&[old,m.header,*new,label]);}
+            }
+            for (new,old) in sg.iter_mut().zip(m.sg) {
+                if *new!=old {
+                    *new=Some(emit(&mut b,&mut n,245,2,&[
+                        old.ok_or_else(unsupported)?,m.header,new.ok_or_else(unsupported)?,label]));
+                }
+            }
+            label=m.label;
+        }
         let name=i.name().ok_or_else(unsupported)?;
+        if name=="s_endpgm" {
+            if pending.is_some(){return Err(unsupported());}
+            break;
+        }
+        if matches!(name,"s_cbranch_scc0"|"s_cbranch_scc1") {
+            if pending.is_some(){return Err(unsupported());}
+            let Fields::Sopp{imm}=i.fields(false) else{return Err(unsupported());};
+            let delta=imm as i16;
+            if delta<=0{return Err(unsupported());}
+            let target=i.offset.checked_add(4+usize::try_from(delta).map_err(|_|unsupported())?*4).ok_or_else(unsupported)?;
+            if !decoded.iter().any(|x|x.offset==target){return Err(unsupported());}
+            let cond=scc.ok_or_else(unsupported)?;
+            let then_label=n;n+=1;let merge_label=n;n+=1;
+            op(&mut b,247,&[merge_label,0]);
+            let (yes,no)=if name=="s_cbranch_scc1"{(merge_label,then_label)}else{(then_label,merge_label)};
+            op(&mut b,250,&[cond,yes,no]);
+            op(&mut b,248,&[then_label]);
+            pending=Some(Merge{offset:target,header:label,label:merge_label,vg,sg,scc,mask});
+            label=then_label;
+            continue;
+        }
         if name=="s_nop" { continue; }
         match i.fields(false) {
             Fields::Sop {dst,src,imm:None}=>{
@@ -269,12 +311,14 @@ pub fn translate_vector_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
     op(&mut w,54,&[1,15,0,10]);op(&mut w,248,&[16]);w.extend(b);op(&mut w,253,&[]);op(&mut w,56,&[]);
     Ok(w)
 }
-/// Synthetic fixture: 16 active lanes end at 9, 16 inactive retain 7.
+/// Synthetic fixture: 16 active lanes end at 10, 16 inactive retain 7.
 pub fn vector_fixture()->Vec<u8>{
     let vop2=|op:u32,src:u32|(op<<25)|src;
     [0x7e00_0287,0xbf06_8585,0x8500_8285,0xbefe_03ff,0x0000_ffff,
       vop2(0x25,0),vop2(0x1d,129),vop2(0x1b,191),vop2(0x1c,128),vop2(0x26,150),
-      0xbf80_0000,0xbf81_0000].iter().flat_map(|w|w.to_le_bytes()).collect()
+      0xbf05_0001,0x7e00_0280,
+      0xbf06_8285,0xbf05_0001,vop2(0x25,129),
+      0xbf81_0000].iter().flat_map(|w|w.to_le_bytes()).collect()
 }
 
 
@@ -366,7 +410,7 @@ mod tests {
         assert_eq!(d[0].name(),Some("s_load_dword"));
         assert_eq!(d[2].name(),Some("s_store_dword"));
         assert!(translate_memory_compute(&code).is_ok());
-        let mut bad=code;bad[16]=8;
+        let mut bad=code;bad[20]=8;
         assert!(translate_memory_compute(&bad).is_err());
     }
     #[test]
