@@ -69,6 +69,9 @@ jobs:
           cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/vector.spv" vector
           spirv-val --target-env vulkan1.0 "$out/vector.spv"
           VECTOR_SPV="$out/vector.spv" "$out/smoke" native_translated_vector_compute --exact --nocapture
+          cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/memory.spv" memory
+          spirv-val --target-env vulkan1.0 "$out/memory.spv"
+          MEMORY_SPV="$out/memory.spv" "$out/smoke" native_translated_memory_compute --exact --nocapture
   wayland-vulkan-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

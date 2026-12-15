@@ -27,12 +27,13 @@ done
 cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/translated.spv"
 spirv-val --target-env vulkan1.0 "$out/translated.spv"
 TRANSLATED_SPV="$out/translated.spv" "$out/smoke" native_translated_empty_compute --exact --nocapture
-for mode in scalar vector; do
+for mode in scalar vector memory; do
     cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/$mode.spv" "$mode"
     spirv-val --target-env vulkan1.0 "$out/$mode.spv"
 done
 SCALAR_SPV="$out/scalar.spv" "$out/smoke" native_translated_scalar_compute --exact --nocapture
 VECTOR_SPV="$out/vector.spv" "$out/smoke" native_translated_vector_compute --exact --nocapture
+MEMORY_SPV="$out/memory.spv" "$out/smoke" native_translated_memory_compute --exact --nocapture
 if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
     cc -std=c11 -Wall -Wextra -Werror tests/native-vulkan/wayland.c $(pkg-config --cflags --libs sdl2 vulkan) -o "$out/wsi"
     SDL_VIDEODRIVER=wayland timeout 30 "$out/wsi"

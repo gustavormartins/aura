@@ -277,9 +277,98 @@ pub fn vector_fixture()->Vec<u8>{
       0xbf80_0000,0xbf81_0000].iter().flat_map(|w|w.to_le_bytes()).collect()
 }
 
+
+/// Synthetic scalar memory ABI: s[2:3] represents a single storage buffer
+/// (not a raw host address). Offset 0 is input, offset 4 is output.
+/// Only canonical non-coherent dword operations with null soffset and
+/// initialized ordinary registers are accepted. No console address ABI.
+pub fn translate_memory_compute(code:&[u8])->Result<Vec<u32>,ShaderError>{
+    use crate::gfx10::{Fields,Operand,Cache};
+    if code.is_empty()||code.len()>4096{return Err(unsupported());}
+    let decoded=gfx10::decode(code)?;
+    let mut offset=0;
+    for i in &decoded{
+        if i.offset!=offset{return Err(unsupported());}
+        offset+=i.words.len()*4;
+    }
+    if offset!=code.len()||decoded.last().map(|i|i.words.as_slice())!=Some(&[0xBF81_0000][..]){
+        return Err(unsupported());
+    }
+    let mut n=12u32;let mut decl=Vec::new();let mut body=Vec::new();
+    fn constant(v:u32,n:&mut u32,d:&mut Vec<u32>)->u32{
+        let id=*n;*n+=1;op(d,43,&[2,id,v]);id
+    }
+    fn emit(b:&mut Vec<u32>,n:&mut u32,opcode:u16,ty:u32,args:&[u32])->u32{
+        let id=*n;*n+=1;let mut a=vec![ty,id];a.extend_from_slice(args);op(b,opcode,&a);id
+    }
+    let zero=constant(0,&mut n,&mut decl);let one=constant(1,&mut n,&mut decl);
+    let mut reg=[None;106];let mut stored=false;
+    for i in &decoded[..decoded.len()-1]{
+        let name=i.name().ok_or_else(unsupported)?;
+        if name=="s_nop"{continue;}
+        match i.fields(false){
+            Fields::Smem{data:Some(Operand::Scalar{code:dst,dwords:1}),base:Operand::Scalar{code:2,dwords:2},
+                offset,soffset:Operand::Scalar{code:125,dwords:1},cache} if dst<106&&dst!=2&&dst!=3&&cache==Cache::default()=>{
+                match(name,offset){
+                    ("s_load_dword",0)=>{
+                        let ptr=emit(&mut body,&mut n,65,5,&[6,zero]);
+                        reg[dst as usize]=Some(emit(&mut body,&mut n,61,2,&[ptr]));
+                    }
+                    ("s_store_dword",4)=>{
+                        let value=reg[dst as usize].ok_or_else(unsupported)?;
+                        let ptr=emit(&mut body,&mut n,65,5,&[6,one]);op(&mut body,62,&[ptr,value]);stored=true;
+                    }
+                    _=>return Err(unsupported()),
+                }
+            }
+            Fields::Sop{dst:Some(Operand::Scalar{code:dst,dwords:1}),src,imm:None} if dst<106&&dst!=2&&dst!=3=>{
+                let mut args=Vec::new();
+                for a in src{
+                    args.push(match a{
+                        Operand::Scalar{code,dwords:1} if code<106=>reg[code as usize].ok_or_else(unsupported)?,
+                        Operand::Const(c @ 128..=192)=>constant(u32::from(c-128),&mut n,&mut decl),
+                        Operand::Const(c @ 193..=208)=>constant(0u32.wrapping_sub(u32::from(c-192)),&mut n,&mut decl),
+                        Operand::Literal(v)=>constant(v,&mut n,&mut decl),
+                        _=>return Err(unsupported()),
+                    });
+                }
+                reg[dst as usize]=Some(match(name,args.as_slice()){
+                    ("s_mov_b32",[a])=>*a,
+                    ("s_add_u32",[a,b])=>emit(&mut body,&mut n,128,2,&[*a,*b]),
+                    ("s_sub_u32",[a,b])=>emit(&mut body,&mut n,130,2,&[*a,*b]),
+                    _=>return Err(unsupported()),
+                });
+            }
+            _=>return Err(unsupported()),
+        }
+    }
+    if !stored{return Err(unsupported());}
+    let mut w=vec![0x0723_0203,0x0001_0000,0,n,0];
+    op(&mut w,17,&[1]);op(&mut w,14,&[0,1]);op(&mut w,15,&[5,8,0x6e69_616d,0]);op(&mut w,16,&[8,17,1,1,1]);
+    op(&mut w,72,&[3,0,35,0]);op(&mut w,72,&[3,1,35,4]);op(&mut w,71,&[3,3]);op(&mut w,71,&[6,34,0]);op(&mut w,71,&[6,33,0]);
+    op(&mut w,19,&[1]);op(&mut w,21,&[2,32,0]);op(&mut w,30,&[3,2,2]);op(&mut w,32,&[4,2,3]);op(&mut w,32,&[5,2,2]);op(&mut w,33,&[7,1]);
+    w.extend(decl);op(&mut w,59,&[4,6,2]);op(&mut w,54,&[1,8,0,7]);op(&mut w,248,&[9]);w.extend(body);op(&mut w,253,&[]);op(&mut w,56,&[]);Ok(w)
+}
+/// s_load_dword s0, s[2:3], 0; s_add_u32 s0,s0,5;
+/// s_store_dword s0,s[2:3],4; s_endpgm.
+pub fn memory_fixture()->Vec<u8>{
+    [0xf400_0001u32,0xfa00_0000,0x8000_8500,0xf440_0001,0xfa00_0004,0xbf81_0000]
+        .iter().flat_map(|w|w.to_le_bytes()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_fixture_lowers_and_rejects_out_of_bounds_offset(){
+        let code=memory_fixture();
+        let d=gfx10::decode(&code).unwrap();
+        assert_eq!(d[0].name(),Some("s_load_dword"));
+        assert_eq!(d[2].name(),Some("s_store_dword"));
+        assert!(translate_memory_compute(&code).is_ok());
+        let mut bad=code;bad[16]=8;
+        assert!(translate_memory_compute(&bad).is_err());
+    }
     #[test]
     fn synthetic_vector_mask_and_scc() {
         let code=vector_fixture();

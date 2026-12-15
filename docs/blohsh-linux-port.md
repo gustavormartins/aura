@@ -284,3 +284,12 @@ tests and optionally WSI under an existing Wayland session; it requires
 the physical GPU, Vulkan development tools, spirv-val, SDL2 development
 headers for WSI and Cargo dependencies. No hardware run was performed.
 Cache impact NONE. CI pending.
+
+### Synthetic dword memory translation
+
+Restricted scalar s_load_dword / s_store_dword with a synthetic storage
+buffer ABI at s[2:3], input offset 0 and output offset 4, null soffset,
+no cache modifiers or raw addresses. Unsupported addresses and operands
+are rejected. CI validates the emitted SPIR-V and checks 37 -> 42 with
+the input unchanged. No guest virtual address mapping, memory ordering,
+general memory opcodes or real console ABI. Cache impact FULL. CI pending.

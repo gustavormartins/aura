@@ -155,3 +155,15 @@ fn native_translated_vector_compute() {
     assert_eq!(unsafe { vector_result_test(words.as_ptr(),std::mem::size_of_val(words.as_slice()),expected.as_ptr(),32) },1);
     eprintln!("32 synthetic lanes: SCC select and EXEC masked VGPR operations verified.");
 }
+
+unsafe extern "C" {
+    fn memory_result_test(words:*const u32,bytes:usize)->c_int;
+}
+#[test]
+fn native_translated_memory_compute(){
+    let bytes=std::fs::read(std::env::var_os("MEMORY_SPV").expect("memory module")).unwrap();
+    assert_eq!(bytes.len()%4,0);
+    let words:Vec<u32>=bytes.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect();
+    assert_eq!(unsafe{memory_result_test(words.as_ptr(),std::mem::size_of_val(words.as_slice()))},1);
+    eprintln!("GFX10 dword load/store synthetic ABI: input 37 unchanged, output 42 verified.");
+}

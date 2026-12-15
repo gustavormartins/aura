@@ -749,7 +749,7 @@ done:
 
 /* Observable synthetic scalar ABI. A single storage-buffer word is written
  * by the translated shader; all resources and pipeline precede dispatch. */
-int vector_result_test(const uint32_t *words, size_t bytes, const uint32_t *expected, uint32_t count) {
+static int buffer_result_test(const uint32_t *words, size_t bytes, const uint32_t *initial, const uint32_t *expected, uint32_t count) {
     if (!count || count > 32) return 0;
     VkDeviceSize size = (VkDeviceSize)count * sizeof(uint32_t);
     SmokeContext *c = smoke_open();
@@ -778,7 +778,8 @@ int vector_result_test(const uint32_t *words, size_t bytes, const uint32_t *expe
         vkBindBufferMemory(c->device, buffer, mem, 0) != VK_SUCCESS) goto done;
     void *mapped = NULL;
     if (vkMapMemory(c->device, mem, 0, size, 0, &mapped) != VK_SUCCESS) goto done;
-    memset(mapped, 0xff, (size_t)size);
+    if (initial) memcpy(mapped, initial, (size_t)size);
+    else memset(mapped, 0xff, (size_t)size);
     vkUnmapMemory(c->device, mem);
     VkDescriptorSetLayoutBinding binding = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
@@ -844,6 +845,16 @@ done:
     budget_free(c, mem, charge);
     smoke_close(c);
     return ok;
+}
+
+int vector_result_test(const uint32_t *words, size_t bytes, const uint32_t *expected, uint32_t count) {
+    return buffer_result_test(words, bytes, NULL, expected, count);
+}
+
+int memory_result_test(const uint32_t *words, size_t bytes) {
+    const uint32_t initial[2] = {37, UINT32_MAX};
+    const uint32_t expected[2] = {37,42};
+    return buffer_result_test(words, bytes, initial, expected, 2);
 }
 
 int scalar_result_test(const uint32_t *words, size_t bytes, uint32_t expected) {
