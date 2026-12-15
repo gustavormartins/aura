@@ -142,3 +142,16 @@ fn native_translated_scalar_compute() {
         .map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
     assert_eq!(unsafe { scalar_result_test(words.as_ptr(), std::mem::size_of_val(words.as_slice()), 32) }, 1);
 }
+
+unsafe extern "C" {
+    fn vector_result_test(words: *const u32, bytes: usize, expected: *const u32, count: u32) -> c_int;
+}
+#[test]
+fn native_translated_vector_compute() {
+    let bytes = std::fs::read(std::env::var_os("VECTOR_SPV").expect("vector module")).unwrap();
+    assert_eq!(bytes.len()%4,0);
+    let words:Vec<u32> = bytes.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect();
+    let expected:[u32;32]=std::array::from_fn(|i|if i<16 {9} else {7});
+    assert_eq!(unsafe { vector_result_test(words.as_ptr(),std::mem::size_of_val(words.as_slice()),expected.as_ptr(),32) },1);
+    eprintln!("32 synthetic lanes: SCC select and EXEC masked VGPR operations verified.");
+}

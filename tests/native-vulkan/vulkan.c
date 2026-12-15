@@ -749,7 +749,9 @@ done:
 
 /* Observable synthetic scalar ABI. A single storage-buffer word is written
  * by the translated shader; all resources and pipeline precede dispatch. */
-int scalar_result_test(const uint32_t *words, size_t bytes, uint32_t expected) {
+int vector_result_test(const uint32_t *words, size_t bytes, const uint32_t *expected, uint32_t count) {
+    if (!count || count > 32) return 0;
+    VkDeviceSize size = (VkDeviceSize)count * sizeof(uint32_t);
     SmokeContext *c = smoke_open();
     if (!c) return 0;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -762,7 +764,7 @@ int scalar_result_test(const uint32_t *words, size_t bytes, uint32_t expected) {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     int ok = 0;
-    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4,
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
     if (vkCreateBuffer(c->device, &bi, NULL, &buffer) != VK_SUCCESS) goto done;
     VkMemoryRequirements req;
@@ -775,9 +777,8 @@ int scalar_result_test(const uint32_t *words, size_t bytes, uint32_t expected) {
     if (budget_allocate(c, &mi, &mem, &charge) != VK_SUCCESS ||
         vkBindBufferMemory(c->device, buffer, mem, 0) != VK_SUCCESS) goto done;
     void *mapped = NULL;
-    if (vkMapMemory(c->device, mem, 0, 4, 0, &mapped) != VK_SUCCESS) goto done;
-    uint32_t sentinel = UINT32_MAX;
-    memcpy(mapped, &sentinel, 4);
+    if (vkMapMemory(c->device, mem, 0, size, 0, &mapped) != VK_SUCCESS) goto done;
+    memset(mapped, 0xff, (size_t)size);
     vkUnmapMemory(c->device, mem);
     VkDescriptorSetLayoutBinding binding = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
@@ -795,7 +796,7 @@ int scalar_result_test(const uint32_t *words, size_t bytes, uint32_t expected) {
     VkDescriptorSetAllocateInfo sai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &set_layout };
     if (vkAllocateDescriptorSets(c->device, &sai, &set) != VK_SUCCESS) goto done;
-    VkDescriptorBufferInfo info = { .buffer = buffer, .offset = 0, .range = 4 };
+    VkDescriptorBufferInfo info = { .buffer = buffer, .offset = 0, .range = size };
     VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         .pBufferInfo = &info };
@@ -824,12 +825,14 @@ int scalar_result_test(const uint32_t *words, size_t bytes, uint32_t expected) {
     VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
     if (vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS ||
         vkQueueWaitIdle(c->queue) != VK_SUCCESS) goto done;
-    if (vkMapMemory(c->device, mem, 0, 4, 0, &mapped) != VK_SUCCESS) goto done;
-    uint32_t result;
-    memcpy(&result, mapped, 4);
+    if (vkMapMemory(c->device, mem, 0, size, 0, &mapped) != VK_SUCCESS) goto done;
+    ok = memcmp(mapped, expected, (size_t)size) == 0;
+    if (!ok) {
+        const uint32_t *actual = mapped;
+        for (uint32_t i=0; i<count; ++i)
+            if (actual[i] != expected[i]) fprintf(stderr, "Lane %u: %u expected %u\n", i, actual[i], expected[i]);
+    } else fprintf(stderr, "Translated output: %u words matched\n", count);
     vkUnmapMemory(c->device, mem);
-    fprintf(stderr, "Translated scalar output: %u (expected %u)\n", result, expected);
-    ok = result == expected;
 done:
     if (cb) vkFreeCommandBuffers(c->device, c->pool, 1, &cb);
     if (pipeline) vkDestroyPipeline(c->device, pipeline, NULL);
@@ -841,4 +844,8 @@ done:
     budget_free(c, mem, charge);
     smoke_close(c);
     return ok;
+}
+
+int scalar_result_test(const uint32_t *words, size_t bytes, uint32_t expected) {
+    return vector_result_test(words, bytes, &expected, 1);
 }

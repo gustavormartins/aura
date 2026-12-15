@@ -261,3 +261,14 @@ CI restricts apt to Ubuntu sources after the Microsoft mirror returned
 403 in run 49607279834; signature checks remain enabled.
 Cache impact NONE for existing DXIL, new separate scalar converter v1.
 CI pending.
+
+### Synthetic wave32 vector and condition subset
+
+An independent compute emitter maps 32 local invocations to synthetic
+lanes, with zero-initialized VGPRs and explicit immediate EXEC masks.
+It lowers simple VOP1/VOP2 integer operations, unsigned scalar comparisons
+and SCC conditional select. Masked VGPR writes preserve inactive lanes.
+The synthetic output buffer verifies 32 values via Vulkan; no assumption
+about real host subgroup size, no branch, memory-opcode, cross-lane, or
+console ABI support. The existing scalar converter is unchanged.
+Cache impact FULL for shader sources. CI pending.

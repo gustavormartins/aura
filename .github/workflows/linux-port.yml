@@ -66,3 +66,6 @@ jobs:
           cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/scalar.spv" scalar
           spirv-val --target-env vulkan1.0 "$out/scalar.spv"
           SCALAR_SPV="$out/scalar.spv" "$out/smoke" native_translated_scalar_compute --exact --nocapture
+          cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/vector.spv" vector
+          spirv-val --target-env vulkan1.0 "$out/vector.spv"
+          VECTOR_SPV="$out/vector.spv" "$out/smoke" native_translated_vector_compute --exact --nocapture
