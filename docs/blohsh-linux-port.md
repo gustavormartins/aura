@@ -166,3 +166,14 @@ The script unsets ICD overrides and performs no downloads or installations.
 Do not register a persistent personal runner to the public repository.
 Hardware execution is pending; no rental has been made. The smoke workload
 is not an FPS or performance benchmark. Cache impact: NONE.
+
+### Offscreen graphics validation
+
+Add a synthetic 16x16 RGBA8 framebuffer, original GLSL vertex/fragment
+shaders and a real Vulkan graphics pipeline. Preparation allocates resources
+and creates the pipeline through PreparedPipelines before interactive mode.
+Sixteen draws reuse the handle, copy the image to coherent host memory and
+verify all 4,096 pixels against the exact expected RGBA color. Mesa software
+CI is the selected test environment; no GTX emulation or 6 GiB budget is
+implemented by this test. No swapchain, presentation, production renderer or
+performance claim. Cache impact: NONE. CI pending at publication.

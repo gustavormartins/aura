@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#[path = "../../crates/larp-core/src/loading_gate.rs"]
+mod loading_gate;
+#[path = "../../crates/larp-core/src/prepared_pipelines.rs"]
+mod prepared_pipelines;
+use std::{ffi::{c_int, c_void}, ptr::NonNull};
+use loading_gate::{EnterError, PrepareError};
+use prepared_pipelines::PreparedPipelines;
+unsafe extern "C" {
+    fn smoke_open() -> *mut c_void;
+    fn smoke_close(c: *mut c_void);
+    fn graphics_prepare(c: *mut c_void, v: *const u32, vb: usize, f: *const u32, fb: usize) -> *mut c_void;
+    fn graphics_destroy(c: *mut c_void, g: *mut c_void);
+    fn graphics_draw(c: *mut c_void, g: *mut c_void) -> c_int;
+}
+struct Context(NonNull<c_void>);
+impl Drop for Context {
+    fn drop(&mut self) { unsafe { smoke_close(self.0.as_ptr()) } }
+}
+struct Graphics<'a>(&'a Context, NonNull<c_void>);
+impl Drop for Graphics<'_> {
+    fn drop(&mut self) { unsafe { graphics_destroy(self.0.0.as_ptr(), self.1.as_ptr()) } }
+}
+fn words(bytes: &[u8]) -> Vec<u32> {
+    assert_eq!(bytes.len() % 4, 0);
+    let v: Vec<_> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    assert_eq!(v[0], 0x0723_0203);
+    v
+}
+#[test]
+fn native_offscreen_graphics() {
+    let ctx = Context(NonNull::new(unsafe { smoke_open() }).expect("Vulkan initialization"));
+    let vert = words(include_bytes!(env!("VERT_SPV")));
+    let frag = words(include_bytes!(env!("FRAG_SPV")));
+    let mut registry = PreparedPipelines::new([1u32]);
+    let mut creates = 0;
+    assert_eq!(registry.enter_interactive(), Err(EnterError::PendingPipelines));
+    registry.prepare(&1, || {
+        creates += 1;
+        let g = unsafe { graphics_prepare(ctx.0.as_ptr(), vert.as_ptr(), std::mem::size_of_val(vert.as_slice()),
+                                          frag.as_ptr(), std::mem::size_of_val(frag.as_slice())) };
+        NonNull::new(g).map(|p| Graphics(&ctx, p)).ok_or("graphics preparation failed")
+    }).unwrap();
+    registry.enter_interactive().unwrap();
+    for _ in 0..16 {
+        let g = registry.get_for_render(&1).unwrap();
+        assert_eq!(unsafe { graphics_draw(g.0.0.as_ptr(), g.1.as_ptr()) }, 1);
+    }
+    assert_eq!(registry.prepare::<()>(&1, || panic!("interactive creation")), Err(PrepareError::NotLoading));
+    assert_eq!(creates, 1);
+    eprintln!("16 offscreen frames, 4096 verified RGBA pixels, 1 graphics pipeline created before interactive mode.");
+}

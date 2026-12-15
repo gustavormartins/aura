@@ -47,3 +47,7 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           "$out/smoke" native_vulkan_pipeline_gate --exact --nocapture
+          glslangValidator -V --target-env vulkan1.0 -o "$out/vert.spv" tests/native-vulkan/offscreen.vert
+          glslangValidator -V --target-env vulkan1.0 -o "$out/frag.spv" tests/native-vulkan/offscreen.frag
+          VERT_SPV="$out/vert.spv" FRAG_SPV="$out/frag.spv" rustc +1.98.1 --edition=2024 --test tests/native-vulkan/graphics.rs -L "native=$out" -l static=smoke -l vulkan -o "$out/graphics"
+          "$out/graphics" native_offscreen_graphics --exact --nocapture
