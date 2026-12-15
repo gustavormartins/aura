@@ -21,3 +21,29 @@ jobs:
         run: rustup toolchain install 1.98.1 --profile minimal
       - name: Compile and test portable crate
         run: cargo +1.98.1 test --locked --package "${{ matrix.crate }}"
+  native-vulkan-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install Linux Vulkan test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers glslang-tools
+      - name: Select pinned Rust toolchain
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Build and run synthetic Vulkan smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          glslangValidator -V --target-env vulkan1.0 -o "$out/smoke.spv" tests/native-vulkan/smoke.comp
+          cc -std=c11 -Wall -Wextra -Werror -c tests/native-vulkan/vulkan.c -o "$out/vulkan.o"
+          ar rcs "$out/libsmoke.a" "$out/vulkan.o"
+          SMOKE_SPV="$out/smoke.spv" rustc +1.98.1 --edition=2024 --test tests/native-vulkan/smoke.rs -L "native=$out" -l static=smoke -l vulkan -o "$out/smoke"
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          "$out/smoke" native_vulkan_pipeline_gate --exact --nocapture

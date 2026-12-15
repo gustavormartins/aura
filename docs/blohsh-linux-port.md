@@ -140,3 +140,14 @@ backend errors and fresh sessions. The native renderer must still supply
 real driver objects, synchronize GPU work and validate persistent cache
 identity. No existing GPU path is modified by this prototype. Cache impact:
 NONE. New tests pending CI at publication.
+
+### Native Vulkan smoke test
+
+Standalone Linux test with original GLSL compute source compiled to SPIR-V at
+test build time, a small C Vulkan FFI helper, and the actual Rust prepared
+pipeline registry. CI uses Mesa lavapipe. The test creates two real Vulkan
+compute pipelines only in loading, checks 1,000 interactive lookups, submits
+three no-op compute dispatches and verifies a miss returns to loading.
+No runtime/game assets or binaries are committed. No new Cargo dependencies,
+cache keys or production engine modifications. This is compute smoke coverage,
+not a graphics renderer or hardware performance test. CI pending at publication.
