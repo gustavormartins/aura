@@ -28,7 +28,9 @@ pub fn translate_empty_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
     let ir = ir::build(code, false, 1)?;
     if ir.blocks.len() != 1 || !ir.inputs.is_empty() ||
         !matches!(ir.blocks[0].exit, crate::ir::Exit::End) ||
-        !ir.blocks[0].phis.is_empty() || !ir.blocks[0].insts.is_empty() {
+        !ir.blocks[0].phis.is_empty() || ir.blocks[0].insts.len() != 1 ||
+        ir.blocks[0].insts[0].name() != "s_endpgm" ||
+        !ir.blocks[0].insts[0].reads.is_empty() || !ir.blocks[0].insts[0].writes.is_empty() {
         return Err(unsupported());
     }
     let mut words = vec![0x0723_0203, 0x0001_0000, 0, 5, 0];
