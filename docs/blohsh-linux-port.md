@@ -65,3 +65,39 @@ Next gate: compare candidate-only changes in general-purpose libraries,
 retain existing regression tests, and validate only with synthetic or
 authorized samples. No external executables or game data are to be fetched
 or committed by this workflow. No source was imported in this audit.
+
+
+## Native renderer requirement: compile before interactive rendering
+
+Accepted product constraint (2026-12-15): shader translation, compilation and
+pipeline creation must occur in a non-interactive loading phase, not during
+active gameplay. Apply this to the proposed native backend and synthetic
+graphics validation first. This is a design requirement, not a claim about
+the current upstream runtime.
+
+- Distinguish compiled shader modules from complete graphics/compute
+  pipelines, including driver compilation. A shader cache hit alone does
+  not prove a pipeline is ready.
+- Loading must expose progress and errors; readiness requires completion of
+  every pipeline in the declared loading manifest, not merely queue submission.
+- The interactive path may only select already-ready pipelines. A missing
+  required pipeline must transition to a non-interactive loading state or
+  report an explicit unsupported configuration, not compile on the frame path
+  or silently substitute an incorrect image.
+- Bound worker concurrency and memory during loading; keep persistent cache
+  separate from user data. Preserve existing Windows cache identity rules.
+  Native Vulkan caches must be scoped to compatible device/driver/cache UUID
+  and to shader and pipeline configuration. Never reuse incompatible blobs.
+- Do not claim that a finite startup manifest covers all dynamically discovered
+  pipeline variants; measure misses and treat them as a validation failure for
+  the affected interactive session.
+
+Acceptance tests (synthetic assets only): cold cache, warm cache, stale cache,
+compile failure, missing pipeline and memory-pressure cases. Instrument
+compiler invocations and pipeline creation; assert zero during the interactive
+phase. Measure loading time and frame-time distribution separately.
+
+Existing AURA evidence: `distro/AURA/bin/launch-aura.ps1` sets
+`LARP_PIPELINE_WAIT_MS=12`; `larp-gpu/src/pipeline/manifest.rs` recognizes
+preload and runtime wait settings. This does not guarantee the new constraint.
+No runtime behavior or cache keys changed in this documentation commit.
