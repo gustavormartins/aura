@@ -106,7 +106,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
-#[cfg(any(feature = "host", all(test, windows)))]
+#[cfg(all(windows, any(feature = "host", test)))]
 pub mod host;
 mod lower;
 mod made;
@@ -115,6 +115,9 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+// The offline DXIL validator loads a Windows DLL; native Linux must use a
+// separately implemented validator, never a stub reporting success.
+#[cfg(windows)]
 pub mod validator;
 mod wave;
 

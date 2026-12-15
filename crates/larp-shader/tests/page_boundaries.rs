@@ -1,4 +1,4 @@
-#![cfg(feature = "host")]
+#![cfg(all(windows, feature = "host"))]
 
 #[path = "page_boundaries/dispatch.rs"]
 mod dispatch;

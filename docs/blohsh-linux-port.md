@@ -113,3 +113,15 @@ exclusion, misses, failures and fresh-session cache verification requirements.
 This is not wired to the existing GPU engine, does not validate cache blobs,
 and does not yet enforce actual driver behavior or parallel worker lifecycle.
 Native backend integration must provide those guarantees. Cache impact: NONE.
+
+### Native shader library build gate
+
+The Windows DLL validator and D3D12 host test runner are gated to Windows.
+CPU-only shader tests remain enabled; the native Linux matrix includes
+`larp-shader`. No fake validation result is supplied on Linux. Native
+Vulkan shader validation and rendering are not implemented by this change.
+The translation algorithm is unchanged, but `emit/mod.rs` participates in
+the existing shader source fingerprint: conservatively classify cache
+impact as FULL and do not reuse incompatible old translations. Existing
+Windows host and validator implementations are retained. Linux CI and
+Windows regression validation are pending at publication.
