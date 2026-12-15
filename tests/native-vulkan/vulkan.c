@@ -189,6 +189,7 @@ done:
 
 /* Independent offscreen graphics test. All graphics resources and pipeline
  * state are created in prepare, and reused by each synchronous draw. */
+typedef struct Texture Texture;
 enum { WIDTH = 16, HEIGHT = 16, PIXEL_BYTES = WIDTH * HEIGHT * 4 };
 typedef struct {
     VkImage image;
@@ -199,6 +200,12 @@ typedef struct {
     VkBuffer readback;
     VkDeviceMemory readback_mem;
     VkDeviceSize image_charge, readback_charge;
+    Texture *texture;
+    VkSampler sampler;
+    VkDescriptorSetLayout set_layout;
+    VkDescriptorPool descriptor_pool;
+    VkDescriptorSet descriptor;
+    VkPipelineLayout sampled_layout;
     VkPipeline pipeline;
 } Graphics;
 
@@ -213,9 +220,148 @@ static int memory_type(SmokeContext *c, uint32_t bits, VkMemoryPropertyFlags fla
     return 0;
 }
 
+/* Texture ownership: allocate/bind a sampled RGBA8 image and create its
+ * view. Upload, sampling, mip generation and streaming are future work. */
+struct Texture {
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView view;
+    VkDeviceSize charge;
+};
+
+static void texture_destroy(SmokeContext *c, Texture *t) {
+    if (!t) return;
+    if (t->view) vkDestroyImageView(c->device, t->view, NULL);
+    if (t->image) vkDestroyImage(c->device, t->image, NULL);
+    budget_free(c, t->memory, t->charge);
+    free(t);
+}
+
+static VkResult texture_create(SmokeContext *c, uint32_t width, uint32_t height, uint32_t levels, Texture **out) {
+    *out = NULL;
+    if (!width || !height || !levels) return VK_ERROR_INITIALIZATION_FAILED;
+    Texture *t = calloc(1, sizeof *t);
+    if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkImageCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = { width, height, 1 }, .mipLevels = levels, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+    VkResult result = vkCreateImage(c->device, &ii, NULL, &t->image);
+    if (result != VK_SUCCESS) goto fail;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(c->device, t->image, &req);
+    uint32_t index;
+    if (!memory_type(c, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &index)) {
+        result = VK_ERROR_FEATURE_NOT_PRESENT;
+        goto fail;
+    }
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = index };
+    result = budget_allocate(c, &ai, &t->memory, &t->charge);
+    if (result != VK_SUCCESS) goto fail;
+    result = vkBindImageMemory(c->device, t->image, t->memory, 0);
+    if (result != VK_SUCCESS) goto fail;
+    VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = t->image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ii.format,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1 } };
+    result = vkCreateImageView(c->device, &vi, NULL, &t->view);
+    if (result != VK_SUCCESS) goto fail;
+    *out = t;
+    return VK_SUCCESS;
+fail:
+    texture_destroy(c, t);
+    return result;
+}
+
+
+/* Upload a synthetic precomputed 4x4 / 2x2 / 1x1 mip chain.
+ * Every level has a distinct exact RGBA color, including alpha. */
+static VkResult texture_upload_mips(SmokeContext *c, Texture *t) {
+    VkBuffer staging = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize charge = 0;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkResult result;
+    enum { BYTES = 84 };
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = BYTES, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    result = vkCreateBuffer(c->device, &bi, NULL, &staging);
+    if (result != VK_SUCCESS) goto done;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, staging, &req);
+    uint32_t index;
+    if (!memory_type(c, req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &index)) {
+        result = VK_ERROR_FEATURE_NOT_PRESENT; goto done;
+    }
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = index };
+    result = budget_allocate(c, &ai, &mem, &charge);
+    if (result != VK_SUCCESS) goto done;
+    result = vkBindBufferMemory(c->device, staging, mem, 0);
+    if (result != VK_SUCCESS) goto done;
+    void *mapped = NULL;
+    result = vkMapMemory(c->device, mem, 0, BYTES, 0, &mapped);
+    if (result != VK_SUCCESS) goto done;
+    unsigned char *p = mapped;
+    for (size_t i = 0; i < 21; ++i) {
+        p[i*4] = i < 16 ? 255 : 0;
+        p[i*4+1] = i >= 16 && i < 20 ? 255 : 0;
+        p[i*4+2] = i == 20 ? 255 : 0;
+        p[i*4+3] = 255;
+    }
+    vkUnmapMemory(c->device, mem);
+    VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    result = vkAllocateCommandBuffers(c->device, &cai, &cb);
+    if (result != VK_SUCCESS) { cb = VK_NULL_HANDLE; goto done; }
+    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    result = vkBeginCommandBuffer(cb, &begin);
+    if (result != VK_SUCCESS) goto done;
+    VkImageMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = t->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 3, 0, 1 } };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, NULL, 0, NULL, 1, &barrier);
+    VkBufferImageCopy copies[3] = {
+        { .bufferOffset = 0, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = {4,4,1} },
+        { .bufferOffset = 64, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1 }, .imageExtent = {2,2,1} },
+        { .bufferOffset = 80, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 2, 0, 1 }, .imageExtent = {1,1,1} }
+    };
+    vkCmdCopyBufferToImage(cb, staging, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 3, copies);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0, 0, NULL, 0, NULL, 1, &barrier);
+    result = vkEndCommandBuffer(cb);
+    if (result != VK_SUCCESS) goto done;
+    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &cb };
+    result = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+    if (result == VK_SUCCESS) result = vkQueueWaitIdle(c->queue);
+done:
+    if (cb) vkFreeCommandBuffers(c->device, c->pool, 1, &cb);
+    if (staging) vkDestroyBuffer(c->device, staging, NULL);
+    budget_free(c, mem, charge);
+    return result;
+}
+
 void graphics_destroy(SmokeContext *c, Graphics *g) {
     if (!g) return;
     if (g->pipeline) vkDestroyPipeline(c->device, g->pipeline, NULL);
+    if (g->sampled_layout) vkDestroyPipelineLayout(c->device, g->sampled_layout, NULL);
+    if (g->descriptor_pool) vkDestroyDescriptorPool(c->device, g->descriptor_pool, NULL);
+    if (g->set_layout) vkDestroyDescriptorSetLayout(c->device, g->set_layout, NULL);
+    if (g->sampler) vkDestroySampler(c->device, g->sampler, NULL);
+    texture_destroy(c, g->texture);
     if (g->fb) vkDestroyFramebuffer(c->device, g->fb, NULL);
     if (g->pass) vkDestroyRenderPass(c->device, g->pass, NULL);
     if (g->view) vkDestroyImageView(c->device, g->view, NULL);
@@ -226,11 +372,46 @@ void graphics_destroy(SmokeContext *c, Graphics *g) {
     free(g);
 }
 
-Graphics *graphics_prepare(SmokeContext *c, const uint32_t *vert, size_t vert_bytes,
-                          const uint32_t *frag, size_t frag_bytes) {
+static Graphics *graphics_prepare_mode(SmokeContext *c, const uint32_t *vert, size_t vert_bytes,
+                          const uint32_t *frag, size_t frag_bytes, int sampled) {
     Graphics *g = calloc(1, sizeof *g);
     if (!g) return NULL;
     VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+
+    if (sampled) {
+        if (texture_create(c, 4, 4, 3, &g->texture) != VK_SUCCESS) goto fail;
+        if (texture_upload_mips(c, g->texture) != VK_SUCCESS) goto fail;
+        VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 2.0f };
+        if (vkCreateSampler(c->device, &sampler, NULL, &g->sampler) != VK_SUCCESS) goto fail;
+        VkDescriptorSetLayoutBinding binding = { .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
+        VkDescriptorSetLayoutCreateInfo si = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1, .pBindings = &binding };
+        if (vkCreateDescriptorSetLayout(c->device, &si, NULL, &g->set_layout) != VK_SUCCESS) goto fail;
+        VkPipelineLayoutCreateInfo li = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1, .pSetLayouts = &g->set_layout };
+        if (vkCreatePipelineLayout(c->device, &li, NULL, &g->sampled_layout) != VK_SUCCESS) goto fail;
+        VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+        VkDescriptorPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size };
+        if (vkCreateDescriptorPool(c->device, &pi, NULL, &g->descriptor_pool) != VK_SUCCESS) goto fail;
+        VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = g->descriptor_pool, .descriptorSetCount = 1, .pSetLayouts = &g->set_layout };
+        if (vkAllocateDescriptorSets(c->device, &ai, &g->descriptor) != VK_SUCCESS) goto fail;
+        VkDescriptorImageInfo info = { .sampler = g->sampler, .imageView = g->texture->view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = g->descriptor, .dstBinding = 0, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &info };
+        vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    }
+
     VkImageCreateInfo image = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
         .extent = { WIDTH, HEIGHT, 1 }, .mipLevels = 1, .arrayLayers = 1,
@@ -318,7 +499,7 @@ Graphics *graphics_prepare(SmokeContext *c, const uint32_t *vert, size_t vert_by
         .stageCount = 2, .pStages = stages, .pVertexInputState = &vi,
         .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &raster,
         .pMultisampleState = &ms, .pColorBlendState = &blend,
-        .layout = c->layout, .renderPass = g->pass, .subpass = 0 };
+        .layout = g->sampled_layout ? g->sampled_layout : c->layout, .renderPass = g->pass, .subpass = 0 };
     if (vkCreateGraphicsPipelines(c->device, VK_NULL_HANDLE, 1, &pipeline, NULL, &g->pipeline) != VK_SUCCESS) goto fail;
     vkDestroyShaderModule(c->device, fs, NULL);
     vkDestroyShaderModule(c->device, vs, NULL);
@@ -328,6 +509,14 @@ fail:
     if (vs) vkDestroyShaderModule(c->device, vs, NULL);
     graphics_destroy(c, g);
     return NULL;
+}
+
+Graphics *graphics_prepare(SmokeContext *c, const uint32_t *vert, size_t vb, const uint32_t *frag, size_t fb) {
+    return graphics_prepare_mode(c, vert, vb, frag, fb, 0);
+}
+
+Graphics *graphics_prepare_sampled(SmokeContext *c, const uint32_t *vert, size_t vb, const uint32_t *frag, size_t fb) {
+    return graphics_prepare_mode(c, vert, vb, frag, fb, 1);
 }
 
 int graphics_draw(SmokeContext *c, Graphics *g) {
@@ -345,6 +534,8 @@ int graphics_draw(SmokeContext *c, Graphics *g) {
         .renderArea = { { 0, 0 }, { WIDTH, HEIGHT } }, .clearValueCount = 1, .pClearValues = &clear };
     vkCmdBeginRenderPass(cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline);
+    if (g->descriptor) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        g->sampled_layout, 0, 1, &g->descriptor, 0, NULL);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(cb);
     VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
@@ -363,7 +554,14 @@ int graphics_draw(SmokeContext *c, Graphics *g) {
     const unsigned char *p = mapped;
     ok = 1;
     for (size_t i = 0; i < PIXEL_BYTES; i += 4) {
-        if (p[i] != 255 || p[i+1] != 0 || p[i+2] != 255 || p[i+3] != 255) {
+        size_t x = (i/4) % WIDTH;
+        unsigned char r = 255, green = 0, blue = 255;
+        if (g->texture) {
+            r = x < 5 ? 255 : 0;
+            green = x >= 5 && x < 10 ? 255 : 0;
+            blue = x >= 10 ? 255 : 0;
+        }
+        if (p[i] != r || p[i+1] != green || p[i+2] != blue || p[i+3] != 255) {
             fprintf(stderr, "Unexpected pixel %zu: %u,%u,%u,%u\n", i/4,
                     (unsigned)p[i], (unsigned)p[i+1], (unsigned)p[i+2], (unsigned)p[i+3]);
             ok = 0; break;
@@ -375,61 +573,6 @@ done:
     return ok;
 }
 
-/* Texture ownership: allocate/bind a sampled RGBA8 image and create its
- * view. Upload, sampling, mip generation and streaming are future work. */
-typedef struct {
-    VkImage image;
-    VkDeviceMemory memory;
-    VkImageView view;
-    VkDeviceSize charge;
-} Texture;
-
-static void texture_destroy(SmokeContext *c, Texture *t) {
-    if (!t) return;
-    if (t->view) vkDestroyImageView(c->device, t->view, NULL);
-    if (t->image) vkDestroyImage(c->device, t->image, NULL);
-    budget_free(c, t->memory, t->charge);
-    free(t);
-}
-
-static VkResult texture_create(SmokeContext *c, uint32_t width, uint32_t height, Texture **out) {
-    *out = NULL;
-    if (!width || !height) return VK_ERROR_INITIALIZATION_FAILED;
-    Texture *t = calloc(1, sizeof *t);
-    if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    VkImageCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
-        .extent = { width, height, 1 }, .mipLevels = 1, .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
-    VkResult result = vkCreateImage(c->device, &ii, NULL, &t->image);
-    if (result != VK_SUCCESS) goto fail;
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(c->device, t->image, &req);
-    uint32_t index;
-    if (!memory_type(c, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &index)) {
-        result = VK_ERROR_FEATURE_NOT_PRESENT;
-        goto fail;
-    }
-    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = req.size, .memoryTypeIndex = index };
-    result = budget_allocate(c, &ai, &t->memory, &t->charge);
-    if (result != VK_SUCCESS) goto fail;
-    result = vkBindImageMemory(c->device, t->image, t->memory, 0);
-    if (result != VK_SUCCESS) goto fail;
-    VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = t->image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ii.format,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-    result = vkCreateImageView(c->device, &vi, NULL, &t->view);
-    if (result != VK_SUCCESS) goto fail;
-    *out = t;
-    return VK_SUCCESS;
-fail:
-    texture_destroy(c, t);
-    return result;
-}
-
 /* Test real small allocations and simulate the boundary without allocating
  * six GiB of host RAM. The test reservation is accounting only. */
 int texture_budget_test(void) {
@@ -439,10 +582,10 @@ int texture_budget_test(void) {
     VkDeviceSize simulated = 0;
     int ok = 0;
     if (c->budget_limit != SIMULATED_VRAM || c->budget_used != 0) goto done;
-    if (texture_create(c, 64, 64, &a) != VK_SUCCESS || !a || !a->charge) goto done;
+    if (texture_create(c, 64, 64, 1, &a) != VK_SUCCESS || !a || !a->charge) goto done;
     VkDeviceSize first = a->charge;
     if (c->budget_used != first) goto done;
-    if (texture_create(c, 64, 64, &b) != VK_SUCCESS || !b) goto done;
+    if (texture_create(c, 64, 64, 1, &b) != VK_SUCCESS || !b) goto done;
     if (c->budget_used != first + b->charge) goto done;
     texture_destroy(c, b); b = NULL;
     if (c->budget_used != first) goto done;
@@ -450,12 +593,12 @@ int texture_budget_test(void) {
     if (!reserve_bytes(c, simulated)) { simulated = 0; goto done; }
     if (c->budget_used != SIMULATED_VRAM) goto done;
     if (reserve_bytes(c, 1)) goto done;
-    if (texture_create(c, 64, 64, &b) != VK_ERROR_OUT_OF_DEVICE_MEMORY || b) goto done;
+    if (texture_create(c, 64, 64, 1, &b) != VK_ERROR_OUT_OF_DEVICE_MEMORY || b) goto done;
     if (c->budget_used != SIMULATED_VRAM) goto done;
     c->budget_used -= simulated; simulated = 0;
     texture_destroy(c, a); a = NULL;
     if (c->budget_used != 0) goto done;
-    if (texture_create(c, 64, 64, &a) != VK_SUCCESS) goto done;
+    if (texture_create(c, 64, 64, 1, &a) != VK_SUCCESS) goto done;
     texture_destroy(c, a); a = NULL;
     if (c->budget_used != 0) goto done;
     if (reserve_bytes(c, UINT64_MAX)) goto done;

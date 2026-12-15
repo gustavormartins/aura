@@ -191,3 +191,13 @@ internal allocation, texture upload/sampling and hardware limits are not
 covered. The separate core SPIR-V input decoder checks header structure,
 and CI uses spirv-val for the original synthetic graphics shaders. This
 does not translate console shaders. Cache impact: NONE. CI pending.
+
+### Sampled mip-chain smoke coverage
+
+Upload original precomputed 4x4, 2x2 and 1x1 RGBA8 mip levels through a
+budgeted staging buffer, transition layouts and bind a combined image
+sampler. A fragment shader selects each level by screen region; 16 frames
+verify 4096 pixels exactly. All pipeline, texture and descriptor setup is
+during loading. This tests explicit mip upload and selection, not runtime
+mipmap generation, streaming or game-derived assets. Cache impact: NONE.
+CI pending at publication.
