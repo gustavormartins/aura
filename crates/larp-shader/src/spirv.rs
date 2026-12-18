@@ -155,6 +155,10 @@ pub fn scalar_fixture() -> Vec<u8> {
 /// Synthetic wave32 ABI: one local invocation per lane, VGPRs initially
 /// zero, EXEC initially all active. No cross-lane or real console ABI.
 pub fn translate_vector_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
+    translate_structured_compute(code).or_else(|_| dispatch_compute(code,false))
+}
+
+fn translate_structured_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
     use crate::gfx10::{Encoding, Fields, Operand, Valu};
     if code.is_empty() || code.len() > 4096 { return Err(unsupported()); }
     let decoded = gfx10::decode(code)?;
@@ -435,6 +439,295 @@ pub fn loop_fixture() -> Vec<u8> {
     code
 }
 
+/// The extended synthetic ABI reads s105 from buffer word 32, clamped to 64.
+/// Words 0..32 are lane outputs. Scalar control cannot depend on VGPRs.
+pub fn translate_dynamic_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
+    dispatch_compute(code, true)
+}
+
+// Lower arbitrary edges into a structured loop. Each sweep visits instructions
+// in address order. A backward edge resumes on the next sweep. The PC gates
+// every write, and EXEC additionally gates vector writes.
+fn dispatch_compute(code: &[u8], dynamic: bool) -> Result<Vec<u32>, ShaderError> {
+    use crate::gfx10::{Encoding, Fields, Operand, Valu};
+    const EXEC: usize = 126;
+    const SCC: usize = 127;
+    const V: usize = 128;
+    const SIZE: usize = V+256;
+    #[derive(Clone,Copy)]
+    enum Arg { Reg(usize), Lit(u32) }
+    use Arg::{Reg,Lit};
+    #[derive(Clone,Copy)]
+    enum Step {
+        Jump(Option<(usize,bool)>,usize),
+        Write(usize,u16,Arg,Arg),
+        Nop,
+    }
+    use Step::*;
+    fn arg(x: Operand, vector: bool) -> Result<Arg,ShaderError> {
+        Ok(match x {
+            Operand::Scalar{code,dwords:1} if code<106 || code==126 => Reg(code as usize),
+            Operand::Vector{reg,dwords:1} if vector => Reg(V+reg as usize),
+            Operand::Const(c @ 128..=192)=>Lit(u32::from(c-128)),
+            Operand::Const(c @ 193..=208)=>Lit(0u32.wrapping_sub(u32::from(c-192))),
+            Operand::Literal(v)=>Lit(v),
+            _=>return Err(unsupported()),
+        })
+    }
+    if code.is_empty() || code.len()>4096 { return Err(unsupported()); }
+    let decoded=gfx10::decode(code)?;
+    let mut steps=Vec::new();
+    let mut offset=0;
+    for i in &decoded {
+        if i.offset!=offset { return Err(unsupported()); }
+        offset+=i.words.len()*4;
+        let name=i.name().ok_or_else(unsupported)?;
+        if name=="s_endpgm" {
+            if offset!=code.len() || i.words.as_slice()!=[0xbf81_0000] {return Err(unsupported());}
+            break;
+        }
+        let step=match i.fields(false) {
+            Fields::Sopp{..} if name=="s_nop"=>Nop,
+            Fields::Sopp{imm}=>{
+                let dest=offset.checked_add_signed(isize::from(imm as i16)*4).ok_or_else(unsupported)?;
+                let target=decoded.iter().position(|x|x.offset==dest).ok_or_else(unsupported)?;
+                Jump(match name {
+                    "s_branch"=>None,
+                    "s_cbranch_scc0"=>Some((SCC,false)),
+                    "s_cbranch_scc1"=>Some((SCC,true)),
+                    "s_cbranch_execz"=>Some((EXEC,false)),
+                    "s_cbranch_execnz"=>Some((EXEC,true)),
+                    _=>return Err(unsupported()),
+                },target)
+            }
+            Fields::Sop{dst,src,imm:None}=>{
+                let dst=match dst {
+                    None=>SCC,
+                    Some(Operand::Scalar{code,dwords:1}) if code<106 || code==126=>code as usize,
+                    _=>return Err(unsupported()),
+                };
+                let opcode=match name {
+                    "s_mov_b32"=>83, "s_cselect_b32"=>169,
+                    "s_add_u32"=>128, "s_sub_u32"=>130,
+                    "s_or_b32"=>197,"s_xor_b32"=>198,"s_and_b32"=>199,
+                    "s_cmp_eq_u32"=>170,"s_cmp_lg_u32"=>171,"s_cmp_gt_u32"=>172,
+                    "s_cmp_ge_u32"=>174,"s_cmp_lt_u32"=>176,"s_cmp_le_u32"=>178,
+                    _=>return Err(unsupported()),
+                };
+                if src.len()!=if opcode==83 {1} else {2} {return Err(unsupported());}
+                Write(dst,opcode,arg(src[0],false)?,if opcode==83 {Lit(0)} else {arg(src[1],false)?})
+            }
+            Fields::Valu(v) if matches!(i.encoding,Encoding::Vop1|Encoding::Vop2)=>{
+                let Valu{dst:Some(Operand::Vector{reg,dwords:1}),src,carry:None,neg:0,abs:0,neg_hi:0,
+                    opsel:0,opsel_hi:0,clamp:false,omod:0,sdwa:None,dpp:None}=v else {return Err(unsupported());};
+                let opcode=match name {
+                    "v_mov_b32"=>83,"v_add_nc_u32"=>128,"v_sub_nc_u32"=>130,
+                    "v_and_b32"=>199,"v_or_b32"=>197,"v_xor_b32"=>198,
+                    _=>return Err(unsupported()),
+                };
+                if src.len()!=if opcode==83 {1} else {2} {return Err(unsupported());}
+                Write(V+reg as usize,opcode,arg(src[0],true)?,if opcode==83 {Lit(0)} else {arg(src[1],true)?})
+            }
+            _=>return Err(unsupported()),
+        };
+        steps.push(step);
+    }
+    if offset!=code.len() || decoded.len()!=steps.len()+1 {return Err(unsupported());}
+
+    // Exhaust the scalar input domain before emitting any cycle. A budget
+    // failure rejects translation, never returns a truncated GPU result.
+    let mut sweeps=1usize;
+    for input in 0..=if dynamic {64} else {0} {
+        let mut r=[None;V];
+        r[EXEC]=Some(u32::MAX);
+        if dynamic {r[105]=Some(input);}
+        let mut pc=0;
+        let mut passes=1;
+        for _ in 0..65536 {
+            let Some(&step)=steps.get(pc) else {break;};
+            let read=|a| match a {
+                Lit(v)=>Ok(v), Reg(k) if k>=V=>Ok(0), Reg(k)=>r[k].ok_or_else(unsupported),
+            };
+            let mut next=pc+1;
+            match step {
+                Nop=>{},
+                Jump(test,target)=>{
+                    if match test {None=>true,Some((k,set))=>(read(Reg(k))?!=0)==set} {next=target;}
+                }
+                Write(dst,opcode,x,y)=>{
+                    let (a,b)=(read(x)?,read(y)?);
+                    if dst<V {
+                        let value=match opcode {
+                            83=>a, 169=>if read(Reg(SCC))?!=0 {a} else {b},
+                            128=>a.wrapping_add(b),130=>a.wrapping_sub(b),
+                            197=>a|b,198=>a^b,199=>a&b,
+                            170=>u32::from(a==b),171=>u32::from(a!=b),172=>u32::from(a>b),
+                            174=>u32::from(a>=b),176=>u32::from(a<b),178=>u32::from(a<=b),
+                            _=>return Err(unsupported()),
+                        };
+                        if matches!(opcode,128|130|197..=199) {
+                            r[SCC]=Some(u32::from(match opcode {
+                                128=>value<a,130=>a>=b,_=>value!=0,
+                            }));
+                        }
+                        r[dst]=Some(value);
+                    }
+                }
+            }
+            if next<=pc {passes+=1;}
+            pc=next;
+        }
+        if pc!=steps.len() || passes*steps.len()>262144 {return Err(unsupported());}
+        sweeps=sweeps.max(passes);
+    }
+    fn constant(v:u32,n:&mut u32,d:&mut Vec<u32>)->u32 {
+        let id=*n; *n+=1; op(d,43,&[2,id,v]); id
+    }
+    fn emit(b:&mut Vec<u32>,n:&mut u32,opcode:u16,ty:u32,args:&[u32])->u32 {
+        let id=*n; *n+=1;
+        let mut a=vec![ty,id]; a.extend_from_slice(args); op(b,opcode,&a); id
+    }
+
+    let mut n=22;
+    let mut d=Vec::new();
+    let mut b=Vec::new();
+    let zero=constant(0,&mut n,&mut d);
+    let one=constant(1,&mut n,&mut d);
+    let length=constant(if dynamic {33} else {32},&mut n,&mut d);
+    let lane=emit(&mut b,&mut n,61,2,&[14]);
+    let lane_bit=emit(&mut b,&mut n,196,2,&[one,lane]);
+    let mut regs=[zero;SIZE];
+    regs[EXEC]=constant(u32::MAX,&mut n,&mut d);
+    if dynamic {
+        let index=constant(32,&mut n,&mut d);
+        let ptr=emit(&mut b,&mut n,65,8,&[13,zero,index]);
+        let input=emit(&mut b,&mut n,61,2,&[ptr]);
+        let max=constant(64,&mut n,&mut d);
+        let high=emit(&mut b,&mut n,172,3,&[input,max]);
+        regs[105]=emit(&mut b,&mut n,169,2,&[high,max,input]);
+    }
+    let mut written=[false;SIZE];
+    for &step in &steps {
+        if let Write(dst,_,_,_)=step {written[dst]=true;}
+    }
+    written[SCC]=true;
+    let limit=constant(sweeps as u32,&mut n,&mut d);
+    let (header,body,cont,exit)=(17,18,19,20);
+    op(&mut b,249,&[header]);
+    op(&mut b,248,&[header]);
+    let mut patches=Vec::new();
+    let mut phi=|initial| {
+        let id=emit(&mut b,&mut n,245,2,&[initial,16,0,cont]);
+        patches.push(b.len()-2);
+        id
+    };
+    let mut pc=phi(zero);
+    let pass=phi(zero);
+    for (k,r) in regs.iter_mut().enumerate() {
+        if written[k] {*r=phi(*r);}
+    }
+    op(&mut b,246,&[exit,cont,0]);
+    op(&mut b,249,&[body]);
+    op(&mut b,248,&[body]);
+    let addresses:Vec<_>=(0..=steps.len()).map(|k|constant(k as u32,&mut n,&mut d)).collect();
+    for (k,&step) in steps.iter().enumerate() {
+        let run=emit(&mut b,&mut n,170,3,&[pc,addresses[k]]);
+        let mut next=addresses[k+1];
+        match step {
+            Nop=>{},
+            Jump(None,target)=>next=addresses[target],
+            Jump(Some((reg,set)),target)=>{
+                let cond=emit(&mut b,&mut n,if set {171} else {170},3,&[regs[reg],zero]);
+                next=emit(&mut b,&mut n,169,2,&[cond,addresses[target],next]);
+            }
+            Write(dst,opcode,x,y)=>{
+                let mut read=|a|match a {Reg(i)=>regs[i],Lit(v)=>constant(v,&mut n,&mut d)};
+                let (a,c)=(read(x),read(y));
+                let value=match opcode {
+                    83=>a,
+                    169=>{
+                        let cond=emit(&mut b,&mut n,171,3,&[regs[SCC],zero]);
+                        emit(&mut b,&mut n,169,2,&[cond,a,c])
+                    }
+                    170..=178=>{
+                        let cond=emit(&mut b,&mut n,opcode,3,&[a,c]);
+                        emit(&mut b,&mut n,169,2,&[cond,one,zero])
+                    }
+                    _=>emit(&mut b,&mut n,opcode,2,&[a,c]),
+                };
+                let mut enabled=run;
+                if dst>=V {
+                    let bit=emit(&mut b,&mut n,199,2,&[regs[EXEC],lane_bit]);
+                    let active=emit(&mut b,&mut n,171,3,&[bit,zero]);
+                    enabled=emit(&mut b,&mut n,167,3,&[run,active]);
+                } else if matches!(opcode,128|130|197..=199) {
+                    let flag=match opcode {
+                        128=>emit(&mut b,&mut n,176,3,&[value,a]),
+                        130=>emit(&mut b,&mut n,174,3,&[a,c]),
+                        _=>emit(&mut b,&mut n,171,3,&[value,zero]),
+                    };
+                    let result=emit(&mut b,&mut n,169,2,&[flag,one,zero]);
+                    regs[SCC]=emit(&mut b,&mut n,169,2,&[run,result,regs[SCC]]);
+                }
+                regs[dst]=emit(&mut b,&mut n,169,2,&[enabled,value,regs[dst]]);
+            }
+        }
+        pc=emit(&mut b,&mut n,169,2,&[run,next,pc]);
+    }
+    op(&mut b,249,&[cont]);
+    op(&mut b,248,&[cont]);
+    let count=emit(&mut b,&mut n,128,2,&[pass,one]);
+    let more=emit(&mut b,&mut n,176,3,&[count,limit]);
+    let live=emit(&mut b,&mut n,171,3,&[pc,addresses[steps.len()]]);
+    let again=emit(&mut b,&mut n,167,3,&[more,live]);
+    op(&mut b,250,&[again,header,exit]);
+    op(&mut b,248,&[exit]);
+    b[patches[0]]=pc;
+    b[patches[1]]=count;
+    let values=regs.iter().enumerate().filter(|(i,_)|written[*i]).map(|(_,v)|*v);
+    for (at,id) in patches[2..].iter().zip(values) {b[*at]=id;}
+    let ptr=emit(&mut b,&mut n,65,8,&[13,zero,lane]); op(&mut b,62,&[ptr,regs[V]]);
+    let mut w=vec![0x0723_0203,0x0001_0000,0,n,0];
+    op(&mut w,17,&[1]);op(&mut w,14,&[0,1]);
+    op(&mut w,15,&[5,15,0x6e69_616d,0,14]);op(&mut w,16,&[15,17,32,1,1]);
+    op(&mut w,71,&[4,6,4]);op(&mut w,72,&[5,0,35,0]);op(&mut w,71,&[5,3]);
+    op(&mut w,71,&[13,34,0]);op(&mut w,71,&[13,33,0]);op(&mut w,71,&[14,11,29]);
+    op(&mut w,19,&[1]);op(&mut w,21,&[2,32,0]);op(&mut w,20,&[3]);w.extend(d);
+    op(&mut w,28,&[4,2,length]);op(&mut w,30,&[5,4]);op(&mut w,32,&[7,2,5]);
+    op(&mut w,32,&[8,2,2]);op(&mut w,32,&[9,1,2]);op(&mut w,33,&[10,1]);
+    op(&mut w,59,&[7,13,2]);op(&mut w,59,&[9,14,1]);
+    op(&mut w,54,&[1,15,0,10]);op(&mut w,248,&[16]);w.extend(b);op(&mut w,253,&[]);op(&mut w,56,&[]);
+    Ok(w)
+}
+
+/// Triangular loop with crossing edges and complementary masks. The inner
+/// trip count is copied from the current outer counter, not a literal.
+pub fn dynamic_fixture() -> Vec<u8> {
+    let mut code=loop_fixture();
+    code.truncate(code.len()-4);
+    let add=|k:u32| (0x25<<25)|(128+k);
+    let tail=[
+        0xbe82_0369, // s2 = s105
+        0xbf06_8002, // s2 == 0
+        0xbf85_0011, // jump to restore
+        0xbe81_0302, // 0: outer: s1 = s2
+        0xbe83_03ff, 0x5555_5555, // 1,2: even lanes
+        0xbefe_0303, // 3: inner: EXEC = s3
+        add(1),      // 4
+        0x8903_c103, // 5: s3 ^= -1
+        0x8081_8101, 0xbf07_8001, 0xbf85_fffa, // 6..8: --s1, back to 3
+        0x8704_8102, // 9: s4 = s2 & 1
+        0xbf85_0002, // 10: odd -> 13
+        0xbf84_0002, // 11: even -> 14
+        0x7e00_0280, // 12: poison
+        add(3),      // 13
+        0x8082_8102, 0xbf07_8002, 0xbf85_ffef, // 14..16: --s2, back to 0
+        0xbefe_03c1, add(5), 0xbf81_0000,
+    ];
+    code.extend(tail.iter().flat_map(|w|w.to_le_bytes()));
+    code
+}
+
 /// Synthetic scalar memory ABI: s[2:3] represents a single storage buffer
 /// (not a raw host address). Offset 0 is input, offset 4 is output.
 /// Only canonical non-coherent dword operations with null soffset and
@@ -536,14 +829,27 @@ mod tests {
     }
 
     #[test]
-    fn reject_unbounded_loop_and_crossing_branches() {
+    fn reject_unbounded_loop_but_accept_crossing_branches() {
         let bytes = |words: &[u32]| words.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<u8>>();
         // SCC comparison, backward conditional branch, reachable end.
         let loop_code = bytes(&[0xbf06_8585, 0xbf85_fffe, 0xbf81_0000]);
         assert_eq!(gfx10::decode(&loop_code).unwrap()[1].name(), Some("s_cbranch_scc1"));
         assert!(translate_vector_compute(&loop_code).is_err());
         let crossing = bytes(&[0xbf06_8585,0xbf85_0002,0xbf85_0002,0x7e00_0287,0x7e00_0287,0xbf81_0000]);
-        assert!(translate_vector_compute(&crossing).is_err());
+        assert!(translate_vector_compute(&crossing).is_ok());
+        let bad=bytes(&[0xbf82_0001,0xbefe_03ff,0x5555_5555,0xbf81_0000]);
+        assert!(translate_vector_compute(&bad).is_err());
+    }
+
+    #[test]
+    fn nested_dynamic_and_exec_branches() {
+        assert!(translate_dynamic_compute(&dynamic_fixture()).is_ok());
+        let words=[0xbefe_0380u32,0xbf88_0001,0x7e00_0287,0xbf81_0000];
+        let code:Vec<u8>=words.iter().flat_map(|w|w.to_le_bytes()).collect();
+        assert!(translate_vector_compute(&code).is_ok());
+        let cycle=[0xbf06_8069u32,0xbf85_ffff,0xbf81_0000];
+        let bad:Vec<u8>=cycle.iter().flat_map(|w|w.to_le_bytes()).collect();
+        assert!(translate_dynamic_compute(&bad).is_err());
     }
 
     #[test]

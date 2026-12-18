@@ -750,7 +750,7 @@ done:
 /* Observable synthetic scalar ABI. A single storage-buffer word is written
  * by the translated shader; all resources and pipeline precede dispatch. */
 static int buffer_result_test(const uint32_t *words, size_t bytes, const uint32_t *initial, const uint32_t *expected, uint32_t count) {
-    if (!count || count > 32) return 0;
+    if (!count || count > 33) return 0;
     VkDeviceSize size = (VkDeviceSize)count * sizeof(uint32_t);
     SmokeContext *c = smoke_open();
     if (!c) return 0;
@@ -849,6 +849,12 @@ done:
 
 int vector_result_test(const uint32_t *words, size_t bytes, const uint32_t *expected, uint32_t count) {
     return buffer_result_test(words, bytes, NULL, expected, count);
+}
+
+int dynamic_result_test(const uint32_t *words, size_t bytes, const uint32_t *expected, uint32_t input) {
+    uint32_t initial[33] = {0};
+    initial[32] = input;
+    return buffer_result_test(words, bytes, initial, expected, 33);
 }
 
 int memory_result_test(const uint32_t *words, size_t bytes) {

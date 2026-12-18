@@ -144,14 +144,14 @@ fn native_translated_scalar_compute() {
 }
 
 unsafe extern "C" {
-    fn vector_result_test(words: *const u32, bytes: usize, expected: *const u32, count: u32) -> c_int;
+    fn dynamic_result_test(words: *const u32, bytes: usize, expected: *const u32, input: u32) -> c_int;
 }
 #[test]
 fn native_translated_vector_compute() {
     let bytes = std::fs::read(std::env::var_os("VECTOR_SPV").expect("vector module")).unwrap();
     assert_eq!(bytes.len()%4,0);
     let words:Vec<u32> = bytes.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect();
-    let expected:[u32;32]=std::array::from_fn(|i| {
+    let base:[u32;32]=std::array::from_fn(|i| {
         let mut value = if i < 16 { 10 } else { 7 };
         let mut active = i < 16;
         for remaining in (1..=3).rev() {
@@ -163,8 +163,20 @@ fn native_translated_vector_compute() {
         }
         value + 2
     });
-    assert_eq!(unsafe { vector_result_test(words.as_ptr(),std::mem::size_of_val(words.as_slice()),expected.as_ptr(),32) },1);
-    eprintln!("32 synthetic lanes: SCC branches, 3 loop iterations, nested EXEC change and reconvergence verified.");
+    for input in [0u32,1,2,3,7,16,31,64,65,u32::MAX] {
+        let mut expected=[0u32;33];
+        expected[32]=input;
+        for lane in 0..32 {
+            let mut value=base[lane]+5;
+            for outer in 1..=input.min(64) {
+                value += (outer + u32::from(lane%2==0))/2;
+                if outer%2==1 && lane%2==0 { value+=3; }
+            }
+            expected[lane]=value;
+        }
+        assert_eq!(unsafe { dynamic_result_test(words.as_ptr(),std::mem::size_of_val(words.as_slice()),expected.as_ptr(),input) },1);
+        eprintln!("Nested loops, crossing branches, EXEC and 32 lanes verified for input {input}");
+    }
 }
 
 unsafe extern "C" {
