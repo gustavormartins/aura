@@ -1,6 +1,6 @@
 //! Experimental fail-closed GFX10 to SPIR-V compute emitter.
 //! SPDX-License-Identifier: GPL-3.0-or-later
-//! Only a canonical, side-effect-free s_endpgm program is supported.
+//! Synthetic test ABIs only.
 //! This does not infer resources, stage ABI, wave semantics or launch size.
 
 use crate::{gfx10, ir, ShaderError};
@@ -186,19 +186,42 @@ pub fn translate_vector_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
     let one=constant(1,&mut n,&mut d);
     let length=constant(32,&mut n,&mut d);
     let mut vg=[zero;256]; let mut sg=[None;106]; let mut scc=None;
-    let mut mask=u32::MAX;
+    let mut mask=constant(u32::MAX,&mut n,&mut d);
     let lane=emit(&mut b,&mut n,61,2,&[14]);
     let lane_bit=emit(&mut b,&mut n,196,2,&[one,lane]);
     struct Merge {
         offset:usize, header:u32, label:u32, vg:[u32;256], sg:[Option<u32>;106],
         scc:Option<u32>, mask:u32,
     }
-    let mut pending:Option<Merge>=None;
+
+    // Recognize a bounded do-while: mov s0,1..64; body; sub s0,s0,1;
+    // cmp_lg_u32 s0,0; cbranch_scc1 body. No other scalar writes in body.
+    let mut region = None;
+    for (end, inst) in decoded.iter().enumerate() {
+        if !matches!(inst.name(),Some("s_cbranch_scc0"|"s_cbranch_scc1")) { continue; }
+        let delta = inst.words[0] as i16;
+        if delta >= 0 { continue; }
+        let target = (inst.offset + 4).checked_add_signed(isize::from(delta)*4)
+            .ok_or_else(unsupported)?;
+        let start = decoded.iter().position(|x| x.offset == target).ok_or_else(unsupported)?;
+        if region.is_some() || start == 0 || end < start+3 ||
+            inst.name() != Some("s_cbranch_scc1") ||
+            !(0xbe80_0381..=0xbe80_03c0).contains(&decoded[start-1].words[0]) ||
+            decoded[end-2].words.as_slice() != [0x8080_8100] ||
+            decoded[end-1].words.as_slice() != [0xbf07_8000] {
+            return Err(unsupported());
+        }
+        region = Some((start,end));
+    }
+    let mut pending:Vec<Merge>=Vec::new();
+    let mut loop_ids = None;
+    let mut carried = Vec::new();
+    let mut written_regs=[false;256];
     let mut label=16;
-    for i in &decoded {
-        if pending.as_ref().is_some_and(|m|m.offset==i.offset) {
-            let m=pending.take().unwrap();
-            if m.mask!=mask||m.scc!=scc{return Err(unsupported());}
+    for (index,i) in decoded.iter().enumerate() {
+        while pending.last().is_some_and(|m|m.offset==i.offset) {
+            let m=pending.pop().unwrap();
+            if m.scc!=scc{return Err(unsupported());}
             op(&mut b,249,&[m.label]);op(&mut b,248,&[m.label]);
             for (new,old) in vg.iter_mut().zip(m.vg) {
                 if *new!=old {*new=emit(&mut b,&mut n,245,2,&[old,m.header,*new,label]);}
@@ -209,27 +232,95 @@ pub fn translate_vector_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
                         old.ok_or_else(unsupported)?,m.header,new.ok_or_else(unsupported)?,label]));
                 }
             }
+            if mask != m.mask {
+                mask=emit(&mut b,&mut n,245,2,&[m.mask,m.header,mask,label]);
+            }
             label=m.label;
+        }
+        if let Some((start,end)) = region {
+            if index == start {
+                if !pending.is_empty() { return Err(unsupported()); }
+                let (header,body,cont,exit)=(n,n+1,n+2,n+3);
+                n+=4;
+                op(&mut b,249,&[header]);
+                op(&mut b,248,&[header]);
+                // Patch incoming IDs after emitting the back edge.
+                let mut phi = |initial| {
+                    let id=emit(&mut b,&mut n,245,2,&[initial,label,0,cont]);
+                    carried.push(b.len()-2);
+                    id
+                };
+                sg[0]=Some(phi(sg[0].ok_or_else(unsupported)?));
+                mask=phi(mask);
+
+                for x in &decoded[start..end-2] {
+                    match x.fields(false) {
+                        Fields::Valu(v) => if let Some(Operand::Vector{reg,..})=v.dst {
+                            written_regs[reg as usize]=true;
+                        },
+                        Fields::Sop{dst:Some(dst),..} if dst != (Operand::Scalar{code:126,dwords:1}) =>
+                            return Err(unsupported()),
+                        _=>{}
+                    }
+                }
+                for (reg,write) in vg.iter_mut().zip(written_regs) {
+                    if write { *reg=phi(*reg); }
+                }
+                loop_ids=Some((header,cont,exit));
+                op(&mut b,246,&[exit,cont,0]);
+                op(&mut b,249,&[body]);
+                op(&mut b,248,&[body]);
+                label=body;
+                scc=None;
+            }
+            if index == end-2 {
+                if !pending.is_empty() { return Err(unsupported()); }
+                let counter=sg[0].ok_or_else(unsupported)?;
+                sg[0]=Some(emit(&mut b,&mut n,130,2,&[counter,one]));
+                continue;
+            }
+            if index == end {
+                let (header,cont,exit)=loop_ids.take().ok_or_else(unsupported)?;
+                let mut incoming=carried.iter();
+                b[*incoming.next().unwrap()]=sg[0].ok_or_else(unsupported)?;
+                b[*incoming.next().unwrap()]=mask;
+                for (reg,write) in vg.iter().zip(written_regs) {
+                    if write { b[*incoming.next().unwrap()]=*reg; }
+                }
+                op(&mut b,249,&[cont]);
+                op(&mut b,248,&[cont]);
+                op(&mut b,250,&[scc.ok_or_else(unsupported)?,header,exit]);
+                op(&mut b,248,&[exit]);
+                label=exit;
+                continue;
+            }
         }
         let name=i.name().ok_or_else(unsupported)?;
         if name=="s_endpgm" {
-            if pending.is_some(){return Err(unsupported());}
+            if !pending.is_empty() || index+1!=decoded.len(){return Err(unsupported());}
             break;
         }
         if matches!(name,"s_cbranch_scc0"|"s_cbranch_scc1") {
-            if pending.is_some(){return Err(unsupported());}
+            if pending.len()>=16{return Err(unsupported());}
             let Fields::Sopp{imm}=i.fields(false) else{return Err(unsupported());};
             let delta=imm as i16;
             if delta<=0{return Err(unsupported());}
             let target=i.offset.checked_add(4+usize::try_from(delta).map_err(|_|unsupported())?*4).ok_or_else(unsupported)?;
             if !decoded.iter().any(|x|x.offset==target){return Err(unsupported());}
+            if pending.last().is_some_and(|m|target>m.offset) { return Err(unsupported()); }
+            if let Some((start,end))=region {
+                if (index<start && target>=decoded[start].offset) ||
+                    (index>=start && index<end && target>decoded[end-2].offset) {
+                    return Err(unsupported());
+                }
+            }
             let cond=scc.ok_or_else(unsupported)?;
             let then_label=n;n+=1;let merge_label=n;n+=1;
             op(&mut b,247,&[merge_label,0]);
             let (yes,no)=if name=="s_cbranch_scc1"{(merge_label,then_label)}else{(then_label,merge_label)};
             op(&mut b,250,&[cond,yes,no]);
             op(&mut b,248,&[then_label]);
-            pending=Some(Merge{offset:target,header:label,label:merge_label,vg,sg,scc,mask});
+            pending.push(Merge{offset:target,header:label,label:merge_label,vg,sg,scc,mask});
             label=then_label;
             continue;
         }
@@ -238,7 +329,7 @@ pub fn translate_vector_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
             Fields::Sop {dst,src,imm:None}=>{
                 if name=="s_mov_b32" && dst==Some(Operand::Scalar{code:126,dwords:1}) {
                     if src.len()!=1 { return Err(unsupported()); }
-                    mask=imm(src[0]).ok_or_else(unsupported)?; continue;
+                    mask=constant(imm(src[0]).ok_or_else(unsupported)?,&mut n,&mut d); continue;
                 }
                 let mut a=Vec::new();
                 for o in src {
@@ -288,8 +379,8 @@ pub fn translate_vector_compute(code: &[u8]) -> Result<Vec<u32>, ShaderError> {
                     }
                     _=>return Err(unsupported()),
                 };
-                if mask==u32::MAX {vg[reg as usize]=value;} else {
-                    let m=constant(mask,&mut n,&mut d);
+                {
+                    let m=mask;
                     let bit=emit(&mut b,&mut n,199,2,&[m,lane_bit]);
                     let enabled=emit(&mut b,&mut n,171,3,&[bit,zero]);
                     vg[reg as usize]=emit(&mut b,&mut n,169,2,&[enabled,value,vg[reg as usize]]);
@@ -321,6 +412,28 @@ pub fn vector_fixture()->Vec<u8>{
       0xbf81_0000].iter().flat_map(|w|w.to_le_bytes()).collect()
 }
 
+
+/// Extend the branch fixture with a three-trip loop. Switch EXEC from
+/// low 16 to even lanes on trip two, then reactivate all lanes after exit.
+pub fn loop_fixture() -> Vec<u8> {
+    let mut code = vector_fixture();
+    code.truncate(code.len()-4);
+    let add = |k:u32| (0x25 << 25) | (128+k);
+    let tail = [
+        0xbe80_0383, // s0 = 3
+        add(1),
+        0xbf06_8200, // s0 == 2
+        0xbf84_0005, // skip nested selection and mask change unless trip two
+        0xbf85_0001,
+        0x7e00_0280, // poison write, must be skipped
+        0xbefe_03ff, 0x5555_5555,
+        add(4),
+        0x8080_8100, 0xbf07_8000, 0xbf85_fff5,
+        0xbefe_03c1, add(2), 0xbf81_0000,
+    ];
+    code.extend(tail.iter().flat_map(|w| w.to_le_bytes()));
+    code
+}
 
 /// Synthetic scalar memory ABI: s[2:3] represents a single storage buffer
 /// (not a raw host address). Offset 0 is input, offset 4 is output.
@@ -423,18 +536,35 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_loop_and_exec_mutation_fail_closed() {
+    fn reject_unbounded_loop_and_crossing_branches() {
         let bytes = |words: &[u32]| words.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<u8>>();
         // SCC comparison, backward conditional branch, reachable end.
         let loop_code = bytes(&[0xbf06_8585, 0xbf85_fffe, 0xbf81_0000]);
         assert_eq!(gfx10::decode(&loop_code).unwrap()[1].name(), Some("s_cbranch_scc1"));
         assert!(translate_vector_compute(&loop_code).is_err());
-        // Conditional skip over a write to EXEC: unsupported divergent mask.
-        let mask_code = bytes(&[0xbf06_8585, 0xbf85_0001, 0xbefe_0380, 0xbf81_0000]);
-        assert!(translate_vector_compute(&mask_code).is_err());
-        // Nested forward conditional skips are not supported.
-        let nested = bytes(&[0xbf06_8585, 0xbf85_0002, 0xbf85_0001, 0x7e00_0287, 0xbf81_0000]);
-        assert!(translate_vector_compute(&nested).is_err());
+        let crossing = bytes(&[0xbf06_8585,0xbf85_0002,0xbf85_0002,0x7e00_0287,0x7e00_0287,0xbf81_0000]);
+        assert!(translate_vector_compute(&crossing).is_err());
+    }
+
+    #[test]
+    fn bounded_loop_with_nested_exec_selection() {
+        let mut code=loop_fixture();
+        let words=translate_vector_compute(&code).unwrap();
+        let mut at=5;
+        let mut loops=0;
+        while at<words.len() {
+            if words[at]&0xffff==246 { loops+=1; }
+            at+=(words[at]>>16) as usize;
+        }
+        assert_eq!(loops,1);
+        let init=code.len()-15*4;
+        for count in [1,64,0] {
+            code[init]=128+count;
+            assert_eq!(translate_vector_compute(&code).is_ok(),count!=0);
+        }
+        code[init]=131;
+        code[init+4..init+8].copy_from_slice(&0xbe80_0383u32.to_le_bytes());
+        assert!(translate_vector_compute(&code).is_err());
     }
     #[test]
     fn memory_fixture_lowers_and_rejects_out_of_bounds_offset(){

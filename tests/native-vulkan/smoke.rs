@@ -151,9 +151,20 @@ fn native_translated_vector_compute() {
     let bytes = std::fs::read(std::env::var_os("VECTOR_SPV").expect("vector module")).unwrap();
     assert_eq!(bytes.len()%4,0);
     let words:Vec<u32> = bytes.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect();
-    let expected:[u32;32]=std::array::from_fn(|i|if i<16 {10} else {7});
+    let expected:[u32;32]=std::array::from_fn(|i| {
+        let mut value = if i < 16 { 10 } else { 7 };
+        let mut active = i < 16;
+        for remaining in (1..=3).rev() {
+            if active { value += 1; }
+            if remaining == 2 {
+                active = i % 2 == 0;
+                if active { value += 4; }
+            }
+        }
+        value + 2
+    });
     assert_eq!(unsafe { vector_result_test(words.as_ptr(),std::mem::size_of_val(words.as_slice()),expected.as_ptr(),32) },1);
-    eprintln!("32 synthetic lanes: SCC select, taken/fallthrough branch and EXEC masked VGPR operations verified.");
+    eprintln!("32 synthetic lanes: SCC branches, 3 loop iterations, nested EXEC change and reconvergence verified.");
 }
 
 unsafe extern "C" {

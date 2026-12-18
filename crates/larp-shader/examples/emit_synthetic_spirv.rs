@@ -4,7 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let words = if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("memory")) {
         larp_shader::spirv::translate_memory_compute(&larp_shader::spirv::memory_fixture())?
     } else if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("vector")) {
-        larp_shader::spirv::translate_vector_compute(&larp_shader::spirv::vector_fixture())?
+        larp_shader::spirv::translate_vector_compute(&larp_shader::spirv::loop_fixture())?
     } else if std::env::args_os().nth(2).is_some() {
         larp_shader::spirv::translate_scalar_compute(&larp_shader::spirv::scalar_fixture())?
     } else {
