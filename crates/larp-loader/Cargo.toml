@@ -8,14 +8,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-larp-core.workspace = true
 larp-pe.workspace = true
 anyhow.workspace = true
+iced-x86.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+larp-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
 blake3.workspace = true
-iced-x86.workspace = true
 windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",
     "Win32_Foundation",

@@ -47,6 +47,11 @@ jobs:
           SMOKE_SPV="$out/smoke.spv" rustc +1.98.1 --edition=2024 --test tests/native-vulkan/smoke.rs -L "native=$out" -l static=smoke -l vulkan -o "$out/smoke"
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
+          cargo +1.98.1 check --locked --manifest-path apps/larp/Cargo.toml
+          cargo +1.98.1 test --locked -p larp -p larp-loader -p larp-hle -p larp-gpu
+          cargo +1.98.1 build --locked --release -p larp
+          target/release/larp self-test
+          if target/release/larp inspect "$out/smoke.spv"; then exit 1; fi
           "$out/smoke" native_vulkan_pipeline_gate --exact --nocapture
           SMOKE_CACHE_DIR="$out" "$out/smoke" native_pipeline_cache_roundtrip --exact --nocapture
           glslangValidator -V --target-env vulkan1.0 -o "$out/vert.spv" tests/native-vulkan/offscreen.vert
@@ -72,6 +77,13 @@ jobs:
           cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/memory.spv" memory
           spirv-val --target-env vulkan1.0 "$out/memory.spv"
           MEMORY_SPV="$out/memory.spv" "$out/smoke" native_translated_memory_compute --exact --nocapture
+      - name: Upload tested Linux diagnostic binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aura-linux-x86_64-preview
+          path: target/release/larp
+          if-no-files-found: error
+          retention-days: 14
   wayland-vulkan-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

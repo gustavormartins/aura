@@ -67,6 +67,9 @@ use shader_sources::source_files;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return; // Agility and DXIL replacement shaders belong to the Windows backend.
+    }
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");

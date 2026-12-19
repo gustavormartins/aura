@@ -2,6 +2,13 @@
 //! `src/texheap.rs`. Only a Windows target has D3D12.
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        let src = "../../tests/native-vulkan/vulkan.c";
+        println!("cargo:rerun-if-changed={src}");
+        cc::Build::new().std("c11").pic(true).file(src).compile("aura_vk");
+        println!("cargo:rustc-link-lib=vulkan");
+        return;
+    }
     println!("cargo:rerun-if-changed=d3d12ma");
     // The directory line covers files added or removed; these name the files
     // compiled below and the header both of them include, so an edit of one
