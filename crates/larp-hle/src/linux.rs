@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod startup;
+mod sync;
 pub struct LinuxResolver;
 thread_local! { static LAST_ERROR:Cell<u32> = const {Cell::new(0)}; }
 
@@ -74,7 +75,7 @@ crt_shim!(memset(dst:*mut c_void,value:i32,n:usize)->*mut c_void);
 crt_shim!(memcmp(a:*const c_void,b:*const c_void,n:usize)->i32);
 crt_shim!(memchr(src:*const c_void,value:i32,n:usize)->*mut c_void);
 
-// Exclusive-only SRW support. Windows x64 uses one pointer-sized, aligned
+// Writer side of the SRW lock. Windows x64 uses one pointer-sized, aligned
 // word initialized to zero. All contenders share a parking mutex, so a
 // release cannot be missed between testing the word and going to sleep.
 use std::sync::{
@@ -187,6 +188,23 @@ impl ImportResolver for LinuxResolver {
             "GetTickCount64" => ("sysinfo", startup::ticks as *const ()),
             "GetTickCount" => ("sysinfo", startup::ticks32 as *const ()),
             "Sleep" => ("synch", startup::sleep as *const ()),
+            "InitializeSRWLock" => ("synch", sync::initialize_srw as *const ()),
+            "TryAcquireSRWLockExclusive" => ("synch", sync::try_exclusive as *const ()),
+            "TryAcquireSRWLockShared" => ("synch", sync::try_shared as *const ()),
+            "AcquireSRWLockShared" => ("synch", sync::shared as *const ()),
+            "ReleaseSRWLockShared" => ("synch", sync::release_shared as *const ()),
+            "InitializeCriticalSection" => ("synch", sync::init as *const ()),
+            "InitializeCriticalSectionAndSpinCount" => ("synch", sync::init_spin as *const ()),
+            "InitializeCriticalSectionEx" => ("synch", sync::init_ex as *const ()),
+            "EnterCriticalSection" => ("synch", sync::enter as *const ()),
+            "TryEnterCriticalSection" => ("synch", sync::try_enter as *const ()),
+            "LeaveCriticalSection" => ("synch", sync::leave as *const ()),
+            "DeleteCriticalSection" => ("synch", sync::delete as *const ()),
+            "InitializeSListHead" => ("interlocked", sync::slist as *const ()),
+            "InterlockedPushEntrySList" => ("interlocked", sync::push as *const ()),
+            "InterlockedPopEntrySList" => ("interlocked", sync::pop as *const ()),
+            "InterlockedFlushSList" => ("interlocked", sync::flush as *const ()),
+            "QueryDepthSList" => ("interlocked", sync::depth as *const ()),
             "AcquireSRWLockExclusive" => ("synch", acquire_exclusive as *const ()),
             "ReleaseSRWLockExclusive" => ("synch", release_exclusive as *const ()),
             "GetCurrentProcessId" => ("processthreads", process_id as *const ()),
