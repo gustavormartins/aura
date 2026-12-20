@@ -154,8 +154,10 @@ pub fn probe(code: &[u8], cache: &Path) -> Result<()> {
     pipelines
         .enter_interactive()
         .map_err(|e| anyhow::anyhow!("gate: {e:?}"))?;
-    let mut frames = [0u128; 120];
-    for time in &mut frames {
+    const N: usize = 120;
+    let mut frames = [0u128; N];
+    let mut compute = [0u128; N];
+    for (index, time) in frames.iter_mut().enumerate() {
         let start = Instant::now();
         for stage in stages {
             let pipeline = pipelines
@@ -169,6 +171,9 @@ pub fn probe(code: &[u8], cache: &Path) -> Result<()> {
                 unsafe { submit(ctx, pipeline.handle.as_ptr()) } == 1,
                 "Vulkan submit or readback failed"
             );
+            if stage == Stage::Compute {
+                compute[index] = start.elapsed().as_nanos();
+            }
         }
         *time = start.elapsed().as_nanos();
     }
@@ -176,10 +181,17 @@ pub fn probe(code: &[u8], cache: &Path) -> Result<()> {
         before == unsafe { smoke_pipeline_calls(ctx) },
         "interactive pipeline creation"
     );
+    // Record only after the loop, keeping I/O outside the measured interval.
+    unsafe { smoke_report_memory(ctx) };
+    if std::env::var_os("SMOKE_TRACE_FRAMES").is_some() {
+        for (index, (&total, &first)) in frames.iter().zip(&compute).enumerate() {
+            println!("frame_ns {index} {first} {} {total}", total - first);
+        }
+    }
     frames.sort_unstable();
     println!(
-        "synthetic_offscreen frames=120 loading_creates={before} interactive_creates=0 p50_ns={} p99_ns={} max_ns={}",
-        frames[59], frames[118], frames[119]
+        "synthetic_offscreen frames=120 loading_creates={before} interactive_creates=0 p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+        frames[59], frames[113], frames[118], frames[119]
     );
     Ok(())
 }
