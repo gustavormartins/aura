@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod startup;
 pub struct LinuxResolver;
 thread_local! { static LAST_ERROR:Cell<u32> = const {Cell::new(0)}; }
 
@@ -135,6 +136,18 @@ impl ImportResolver for LinuxResolver {
             address: address as usize,
             provenance: Provenance::Hle,
         };
+        if dll.eq_ignore_ascii_case("api-ms-win-crt-runtime-l1-1-0.dll") {
+            return match name.as_str() {
+                "_initterm" => found(startup::init as *const ()),
+                "_initterm_e" => found(startup::check as *const ()),
+                "_initialize_onexit_table" => found(startup::initialize as *const ()),
+                "_register_onexit_function" => found(startup::register as *const ()),
+                "_execute_onexit_table" => found(startup::execute as *const ()),
+                "_errno" => found(startup::errno as *const ()),
+                "_set_errno" => found(startup::set_errno as *const ()),
+                _ => Resolution::Missing,
+            };
+        }
         if dll.eq_ignore_ascii_case("xmem.dll") {
             return match name.as_str() {
                 "XMemAllocDefault" => found(xmem_alloc_default as *const ()),
@@ -161,6 +174,19 @@ impl ImportResolver for LinuxResolver {
             };
         }
         let (group, address) = match name.as_str() {
+            "TlsAlloc" => ("processthreads", startup::tls_alloc as *const ()),
+            "TlsGetValue" => ("processthreads", startup::tls_get as *const ()),
+            "TlsSetValue" => ("processthreads", startup::tls_set as *const ()),
+            "TlsFree" => ("processthreads", startup::tls_free as *const ()),
+            "GetCurrentProcess" => ("processthreads", startup::process as *const ()),
+            "GetCurrentThread" => ("processthreads", startup::current_thread as *const ()),
+            "FlsAlloc" => ("fibers", startup::fls_alloc as *const ()),
+            "FlsSetValue" => ("fibers", startup::fls_set as *const ()),
+            "FlsGetValue" => ("fibers", startup::fls_get as *const ()),
+            "FlsFree" => ("fibers", startup::fls_free as *const ()),
+            "GetTickCount64" => ("sysinfo", startup::ticks as *const ()),
+            "GetTickCount" => ("sysinfo", startup::ticks32 as *const ()),
+            "Sleep" => ("synch", startup::sleep as *const ()),
             "AcquireSRWLockExclusive" => ("synch", acquire_exclusive as *const ()),
             "ReleaseSRWLockExclusive" => ("synch", release_exclusive as *const ()),
             "GetCurrentProcessId" => ("processthreads", process_id as *const ()),
@@ -172,8 +198,9 @@ impl ImportResolver for LinuxResolver {
             "QueryPerformanceFrequency" => ("profile", frequency as *const ()),
             _ => return Resolution::Missing,
         };
+        let version = if name == "Sleep" { "1-2-0" } else { "1-1-0" };
         if !dll.eq_ignore_ascii_case("kernel32.dll")
-            && !dll.eq_ignore_ascii_case(&format!("api-ms-win-core-{group}-l1-1-0.dll"))
+            && !dll.eq_ignore_ascii_case(&format!("api-ms-win-core-{group}-l{version}.dll"))
         {
             return Resolution::Missing;
         }
