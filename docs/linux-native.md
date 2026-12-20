@@ -39,11 +39,25 @@ O primeiro probe usa uma pasta vazia. O segundo oferece o cache salvo ao driver.
 
 ## Superfície nativa
 
-- A HLE liga funções Win64 a implementações Rust e rotinas System V com assinaturas explícitas. Inclui IDs de processo e thread, último erro por thread, relógios, lock SRW exclusivo, memória do CRT e alocação XMem padrão de CPU. As variantes XMem com hooks, endereços de 32 bits e tipos de memória especiais ficam fora do suporte. Símbolos desconhecidos permanecem com slot nulo.
+- A HLE liga funções Win64 a implementações Rust e rotinas System V com assinaturas explícitas. Inclui IDs de processo e thread, último erro por thread, relógios, locks SRW compartilhados e exclusivos, memória do CRT e alocação XMem padrão de CPU. As variantes XMem com hooks, endereços de 32 bits e tipos de memória especiais ficam fora do suporte. Símbolos desconhecidos permanecem com slot nulo.
 - O probe chama duas funções Win64 conhecidas da imagem sintética e traduz um programa compute GFX10 mínimo contido no modelo TLS. A suíte também testa os subconjuntos escalar, vetorial e de memória do tradutor existente. Vertex e fragment vêm de GLSL próprio compilado no build. A cobertura ainda não inclui tradução geral de comandos Xbox ou shaders gráficos GFX10.
 - O registro PreparedPipelines prepara os dois pipelines durante a carga. Uma chave inesperada devolve a máquina de estados ao carregamento e impede novos quadros. O probe termina com erro se essa situação ocorrer. Os testes do registro cobrem a retomada após preparação. O contador cobre chamadas explícitas a vkCreate*Pipelines, sem visibilidade sobre compilação interna do driver.
 - O perfil limita alocações explícitas a 6 GiB e, com VK_EXT_memory_budget, preserva 10% do orçamento de cada heap local. Sem a extensão vale o limite fixo. O teste prepara textura, mipmaps e descriptors antes do loop e reutiliza os recursos. A apresentação FIFO usa um semáforo por imagem. Ainda faltam streaming contínuo, política de expulsão, redimensionamento e integração da swapchain com o renderizador da aplicação.
 - Não se exige ray tracing nem aceleração por Tensor Cores. Um filtro espacial de passagem única é uma opção para avaliação futura. Faltam frames representativos para medir qualidade, custo e resolução apropriada.
+
+## Diagnóstico de inicialização e dependências
+
+```sh
+./target/release/larp dependencies "/caminho/para/pasta-de-dlls"
+SMOKE_REQUIRE_1660_SUPER=1 ./target/release/larp self-test
+python3 tests/native-vulkan/paired.py "$HOME/medicoes-aura-$(date +%s)"
+```
+
+O comando `dependencies` examina arquivos regulares .dll no primeiro nível, sem seguir links. Cada linha TSV traz solicitante, biblioteca, símbolo e estado. `HLE` indica um endereço nativo resolvido, `export` identifica um RVA de outra imagem e `missing` indica uma referência pendente. A consulta aceita nomes, ordinais e encaminhamentos com limite de profundidade. A tabela de exceções é validada por intervalos. A recuperação de RIP e RSP requer um corpo de função fora do epílogo, uma pilha capturada e um subconjunto de prólogos AMD64. Não há despacho SEH.
+
+`self-test` usa o interpretador restrito e o shader escalar sintético com leitura de volta. `interpret` continua limitado a instruções e serviços sem argumentos explicitamente autorizados. O registro de HLE do preflight é mais amplo. Os testes de callbacks de CRT e FLS usam apenas funções sintéticas Win64. TLS dinâmico usa o thread do host, com uma fibra implícita por thread. Não há troca de fibras ou PEB/TEB completo. Há operações de heap e reservas privadas sem execução, com commit e decommit de páginas alinhadas. A HLE de arquivos aceita leituras síncronas de arquivos regulares previamente montados por `mount_read_only`. O namespace começa vazio. CloseHandle cobre esses handles de arquivo.
+
+O comparador usa 20 pares alternados em uma GPU NVIDIA estrita com VK_EXT_memory_budget e grava uma tabela TSV e os logs dos 4.800 quadros, além do aquecimento inicial. O diretório de saída deve ser novo. O perfilamento usa `SMOKE_TRACE_FRAMES` para emitir os tempos de cada etapa depois do loop. Não limpe o cache global do driver.
 
 ## Como interpretar os tempos
 

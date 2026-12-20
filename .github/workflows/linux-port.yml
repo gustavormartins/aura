@@ -87,16 +87,23 @@ jobs:
   windows-regression:
     runs-on: windows-2025
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify Windows backend and PSO identity
+      - name: Check Windows CLI and backend
         shell: pwsh
         run: |
           rustup toolchain install 1.98.1 --profile minimal
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo +1.98.1 check --locked -p larp
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test Windows pipeline cache isolation
+        shell: pwsh
+        run: |
           cargo +1.98.1 test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory | Tee-Object -Variable results
           if ($LASTEXITCODE -or !($results -match '1 passed')) { throw "Windows PSO regression not verified" }
