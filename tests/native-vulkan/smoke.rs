@@ -102,9 +102,9 @@ fn native_pipeline_cache_roundtrip() {
         pipelines.get_for_render(&1).unwrap().dispatch();
     }
     let original = std::fs::read(&path).unwrap();
-    assert!(original.len() >= 72);
+    assert!(original.len() >= 104);
     let ctx = Context(NonNull::new(unsafe { smoke_open() }).unwrap());
-    for offset in [0, 8, 12, 16, 24, 40, 56] {
+    for offset in [0, 8, 12, 16, 24, 40, 56, 72, 88] {
         let mut wrong = original.clone();
         wrong[offset] ^= 1;
         std::fs::write(&path, wrong).unwrap();

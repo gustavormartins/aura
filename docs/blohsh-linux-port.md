@@ -1,4 +1,6 @@
-# Native Linux port — initial scope
+# Native Linux port — history
+
+See [the native Linux guide](linux-native.md) for current build and test commands. Earlier entries below describe historical milestones.
 
 Upstream baseline: `fc74200a8f4940683786c1a29f8671acca60a445`.
 Branch: `linux-port` in the Blohsh fork. License: upstream GPL-3.0-or-later.
@@ -25,7 +27,7 @@ Run the selected portable crates from an audited checkout:
 cargo test --locked -p larp-core -p larp-formats -p larp-pe -p larp-tracy
 ```
 
-The complete workspace and executable are not claimed to build on Linux.
+At this initial milestone, the full workspace and executable had not yet been validated on Linux.
 The original Win32/D3D12 renderer is unchanged. No shader cache keys,
 platform-specific NVIDIA driver settings, or Windows execution paths changed.
 No binaries, game files, keys or proprietary inputs are included.

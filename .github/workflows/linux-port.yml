@@ -38,45 +38,13 @@ jobs:
       - name: Build and run synthetic Vulkan smoke test
         shell: bash
         run: |
-          set -euo pipefail
-          out="$(mktemp -d)"
-          trap 'rm -rf "$out"' EXIT
-          glslangValidator -V --target-env vulkan1.0 -o "$out/smoke.spv" tests/native-vulkan/smoke.comp
-          cc -std=c11 -Wall -Wextra -Werror -c tests/native-vulkan/vulkan.c -o "$out/vulkan.o"
-          ar rcs "$out/libsmoke.a" "$out/vulkan.o"
-          SMOKE_SPV="$out/smoke.spv" rustc +1.98.1 --edition=2024 --test tests/native-vulkan/smoke.rs -L "native=$out" -l static=smoke -l vulkan -o "$out/smoke"
-          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
-          test -n "$VK_DRIVER_FILES"
-          cargo +1.98.1 check --locked --manifest-path apps/larp/Cargo.toml
+          bash tests/native-vulkan/run-1660-super.sh lavapipe
           cargo +1.98.1 test --locked -p larp -p larp-loader -p larp-hle -p larp-gpu
           cargo +1.98.1 build --locked --release -p larp
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
           target/release/larp self-test
-          if target/release/larp inspect "$out/smoke.spv"; then exit 1; fi
-          "$out/smoke" native_vulkan_pipeline_gate --exact --nocapture
-          SMOKE_CACHE_DIR="$out" "$out/smoke" native_pipeline_cache_roundtrip --exact --nocapture
-          glslangValidator -V --target-env vulkan1.0 -o "$out/vert.spv" tests/native-vulkan/offscreen.vert
-          glslangValidator -V --target-env vulkan1.0 -o "$out/frag.spv" tests/native-vulkan/offscreen.frag
-          spirv-val --target-env vulkan1.0 "$out/vert.spv"
-          spirv-val --target-env vulkan1.0 "$out/frag.spv"
-          glslangValidator -V --target-env vulkan1.0 -o "$out/sampled.spv" tests/native-vulkan/sampled.frag
-          spirv-val --target-env vulkan1.0 "$out/sampled.spv"
-          SAMPLED_SPV="$out/sampled.spv" VERT_SPV="$out/vert.spv" FRAG_SPV="$out/frag.spv" rustc +1.98.1 --edition=2024 --test tests/native-vulkan/graphics.rs -L "native=$out" -l static=smoke -l vulkan -o "$out/graphics"
-          "$out/graphics" native_offscreen_graphics --exact --nocapture
-          "$out/graphics" native_texture_budget --exact --nocapture
-          "$out/graphics" native_sampled_mip_chain --exact --nocapture
-          cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/translated.spv"
-          spirv-val --target-env vulkan1.0 "$out/translated.spv"
-          TRANSLATED_SPV="$out/translated.spv" "$out/smoke" native_translated_empty_compute --exact --nocapture
-          "$out/graphics" native_generated_mip_chain --exact --nocapture
-          cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/scalar.spv" scalar
-          spirv-val --target-env vulkan1.0 "$out/scalar.spv"
-          SCALAR_SPV="$out/scalar.spv" "$out/smoke" native_translated_scalar_compute --exact --nocapture
-          cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/vector.spv" vector
-          spirv-val --target-env vulkan1.0 "$out/vector.spv"
-          VECTOR_SPV="$out/vector.spv" "$out/smoke" native_translated_vector_compute --exact --nocapture
-          cargo +1.98.1 run --locked -p larp-shader --example emit_synthetic_spirv -- "$out/memory.spv" memory
-          spirv-val --target-env vulkan1.0 "$out/memory.spv"
-          MEMORY_SPV="$out/memory.spv" "$out/smoke" native_translated_memory_compute --exact --nocapture
+          if target/release/larp inspect Cargo.toml; then exit 1; fi
       - name: Upload tested Linux diagnostic binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -95,7 +63,7 @@ jobs:
         run: |
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y --no-install-recommends weston libsdl2-dev libvulkan-dev mesa-vulkan-drivers
-      - name: Present one native Wayland frame
+      - name: Present native Wayland frames
         shell: bash
         run: |
           set -euo pipefail
@@ -114,5 +82,21 @@ jobs:
             sleep 0.2
           done
           test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
-          cc -std=c11 -Wall -Wextra -Werror tests/native-vulkan/wayland.c $(pkg-config --cflags --libs sdl2 vulkan) -o "$out/wsi"
+          cc -std=c11 -Wall -Wextra -Werror -fPIE -pie tests/native-vulkan/wayland.c $(pkg-config --cflags --libs sdl2 vulkan) -o "$out/wsi"
           timeout 30 "$out/wsi"
+  windows-regression:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify Windows backend and PSO identity
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.98.1 check --locked -p larp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.98.1 test --locked -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory | Tee-Object -Variable results
+          if ($LASTEXITCODE -or !($results -match '1 passed')) { throw "Windows PSO regression not verified" }

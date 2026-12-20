@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Native Vulkan smoke test helper. Original synthetic workload only. */
+ * Native Vulkan backend for the Linux probe and regression tests. Original synthetic workload only. */
+#define _POSIX_C_SOURCE 200809L
+#include <unistd.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -15,6 +18,9 @@ typedef struct {
     VkPipelineLayout layout;
     VkPipelineCache cache;
     VkDeviceSize budget_limit, budget_used;
+    uint32_t pipeline_calls;
+    int use_heap_budget;
+    unsigned char workload[32];
 } SmokeContext;
 
 typedef struct {
@@ -32,9 +38,50 @@ static int reserve_bytes(SmokeContext *c, VkDeviceSize bytes) {
     return 1;
 }
 
+/* The process-wide cap also protects drivers without EXT_memory_budget.
+ * Apply a separate, live per-heap check before charging an allocation. */
+static int heap_available(SmokeContext *c, uint32_t type, VkDeviceSize bytes, int report) {
+    if (!c->use_heap_budget) return 1;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+    VkPhysicalDeviceMemoryProperties2 props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget };
+    vkGetPhysicalDeviceMemoryProperties2(c->physical, &props);
+    for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
+        if (!(props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        if (report) {
+            fprintf(stderr, "Local heap %u budget=%llu usage=%llu bytes\n", i,
+                    (unsigned long long)budget.heapBudget[i], (unsigned long long)budget.heapUsage[i]);
+        } else if (props.memoryProperties.memoryTypes[type].heapIndex == i) {
+            VkDeviceSize limit = budget.heapBudget[i] - budget.heapBudget[i] / 10;
+            return budget.heapUsage[i] <= limit && bytes <= limit - budget.heapUsage[i];
+        }
+    }
+    return 1;
+}
+
+void smoke_report_memory(SmokeContext *c) {
+    fprintf(stderr, "prepared_explicit_bytes=%llu dynamic_budget=%d\n",
+            (unsigned long long)c->budget_used, c->use_heap_budget);
+    heap_available(c, 0, 0, 1);
+}
+
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
+}
+
+static void report_create(const char *stage, uint64_t start) {
+    uint64_t end = monotonic_ns();
+    if (start && end >= start)
+        fprintf(stderr, "driver_%s_create_ns=%llu\n", stage, (unsigned long long)(end - start));
+}
+
 static VkResult budget_allocate(SmokeContext *c, const VkMemoryAllocateInfo *info,
                                 VkDeviceMemory *out, VkDeviceSize *charged) {
-    if (!reserve_bytes(c, info->allocationSize)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (!heap_available(c, info->memoryTypeIndex, info->allocationSize, 0) ||
+        !reserve_bytes(c, info->allocationSize)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     VkResult result = vkAllocateMemory(c->device, info, NULL, out);
     if (result != VK_SUCCESS) {
         c->budget_used -= info->allocationSize;
@@ -69,7 +116,7 @@ SmokeContext *smoke_open(void) {
     c->budget_limit = SIMULATED_VRAM;
     VkPhysicalDevice *devices = NULL;
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "Blohsh native Vulkan smoke", .apiVersion = VK_API_VERSION_1_0 };
+        .pApplicationName = "Blohsh native Vulkan smoke", .apiVersion = VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &app };
     if (vkCreateInstance(&ii, NULL, &c->instance) != VK_SUCCESS) goto fail;
@@ -123,6 +170,20 @@ SmokeContext *smoke_open(void) {
             fprintf(stderr, "Device-local heap %u: %llu bytes\n", i,
                     (unsigned long long)memory.memoryHeaps[i].size);
     }
+    uint32_t extensions = 0;
+    if (props.apiVersion >= VK_API_VERSION_1_1 &&
+        vkEnumerateDeviceExtensionProperties(chosen, NULL, &extensions, NULL) == VK_SUCCESS && extensions) {
+        VkExtensionProperties *list = calloc(extensions, sizeof *list);
+        if (!list) goto fail;
+        if (vkEnumerateDeviceExtensionProperties(chosen, NULL, &extensions, list) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < extensions; ++i)
+                if (!strcmp(list[i].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+                    c->use_heap_budget = 1;
+        }
+        free(list);
+    }
+    if (c->use_heap_budget) heap_available(c, 0, 0, 1);
+    else fprintf(stderr, "No live heap budget; explicit allocation cap only.\n");
     float priority = 1.0f;
     VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority };
@@ -157,7 +218,10 @@ SmokePipeline *smoke_prepare(SmokeContext *c, const uint32_t *words, size_t byte
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main" },
         .layout = c->layout };
+    c->pipeline_calls++;
+    uint64_t create_start = monotonic_ns();
     VkResult result = vkCreateComputePipelines(c->device, c->cache, 1, &ci, NULL, &p->pipeline);
+    report_create("compute", create_start);
     vkDestroyShaderModule(c->device, shader, NULL);
     if (result != VK_SUCCESS || !p->pipeline) {
         if (p->pipeline) vkDestroyPipeline(c->device, p->pipeline, NULL);
@@ -547,7 +611,10 @@ static Graphics *graphics_prepare_mode(SmokeContext *c, const uint32_t *vert, si
         .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &raster,
         .pMultisampleState = &ms, .pColorBlendState = &blend,
         .layout = g->sampled_layout ? g->sampled_layout : c->layout, .renderPass = g->pass, .subpass = 0 };
+    c->pipeline_calls++;
+    uint64_t create_start = monotonic_ns();
     if (vkCreateGraphicsPipelines(c->device, c->cache, 1, &pipeline, NULL, &g->pipeline) != VK_SUCCESS) goto fail;
+    report_create("graphics", create_start);
     vkDestroyShaderModule(c->device, fs, NULL);
     vkDestroyShaderModule(c->device, vs, NULL);
     return g;
@@ -674,13 +741,22 @@ done:
 /* Experimental, private test-cache file. Native-endian Vulkan payload and
  * explicit outer identity; never import blobs from untrusted sources.
  * This is not a production cache directory, locking or crash-safe writer. */
-enum { CACHE_MAX = 16 * 1024 * 1024, CACHE_HEADER = 40 };
+enum { CACHE_MAX = 16 * 1024 * 1024, CACHE_HEADER = 72 };
 static void cache_identity(SmokeContext *c, unsigned char out[CACHE_HEADER]) {
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(c->physical, &p);
-    const uint32_t fields[6] = { 0x424c5043, 1, p.vendorID, p.deviceID, p.driverVersion, p.apiVersion };
+    const uint32_t fields[6] = { 0x424c5043, 2, p.vendorID, p.deviceID, p.driverVersion, p.apiVersion };
     memcpy(out, fields, sizeof fields);
     memcpy(out + sizeof fields, p.pipelineCacheUUID, VK_UUID_SIZE);
+    memcpy(out + 40, c->workload, sizeof c->workload);
+}
+
+uint32_t smoke_pipeline_calls(const SmokeContext *c) {
+    return c->pipeline_calls;
+}
+
+void smoke_workload(SmokeContext *c, const unsigned char key[32]) {
+    memcpy(c->workload, key, sizeof c->workload);
 }
 
 static int valid_vulkan_cache_header(SmokeContext *c, const unsigned char *data, size_t size) {
@@ -707,11 +783,19 @@ int smoke_cache_save(SmokeContext *c, const char *path) {
         !valid_vulkan_cache_header(c, data, n)) goto done;
     unsigned char header[CACHE_HEADER];
     cache_identity(c, header);
-    FILE *f = fopen(path, "wb");
-    if (!f) goto done;
+    char *tmp = malloc(strlen(path) + sizeof ".XXXXXX");
+    if (!tmp) goto done;
+    sprintf(tmp, "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd < 0) { free(tmp); goto done; }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(tmp); free(tmp); goto done; }
     ok = fwrite(header, 1, sizeof header, f) == sizeof header &&
          fwrite(data, 1, n, f) == n;
     if (fclose(f) != 0) ok = 0;
+    if (ok && rename(tmp, path) != 0) ok = 0;
+    if (!ok) unlink(tmp);
+    free(tmp);
 done:
     free(data);
     return ok;
@@ -808,7 +892,10 @@ static int buffer_result_test(const uint32_t *words, size_t bytes, const uint32_
     VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = shader, .pName = "main" }, .layout = layout };
+    c->pipeline_calls++;
+    uint64_t create_start = monotonic_ns();
     if (vkCreateComputePipelines(c->device, c->cache, 1, &ci, NULL, &pipeline) != VK_SUCCESS) goto done;
+    report_create("compute", create_start);
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
     if (vkAllocateCommandBuffers(c->device, &ai, &cb) != VK_SUCCESS) { cb = VK_NULL_HANDLE; goto done; }

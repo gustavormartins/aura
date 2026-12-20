@@ -1,5 +1,7 @@
 # AURA
 
+**Linux x86-64 experimental** · [Compilação, inspeção PE64 e testes Vulkan](docs/linux-native.md). A branch `linux-port` ainda não inicia jogos. As notas abaixo descrevem o backend Windows.
+
 > **(LEMBRANDO QUE ESTA BUILD FOI TESTADA E FEITA DIRETAMENTE PARA MEU PC "GTX1660 6GB, 16RAM, WIN10, DRIVER 621.57 E XEON E5 2640 V3)**
 > **(E CASO TENHA CONFIGURAÇÕES PRONTA NO SETTINGS.INI FORAM FEITAS TOTALMENTE PARA MINHA CONFIGURAÇÃO)**
 >

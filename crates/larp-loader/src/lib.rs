@@ -1,7 +1,36 @@
-//! Platform-specific implementations. Windows uses the original runtime.
-//! The Linux implementation supports a restricted, interpreted PE64 subset.
-#[cfg(windows)]
-include!("windows_exports.rs");
+//! The Linux backend stages PE data without executing guest instructions.
+//!
+//! ## Windows backend
+//!
+//! Runs a title's original x86-64 code natively, inside our process.
+//!
+//! Xbox Series X|S executables are x86-64 PE32+ images built for a Zen 2
+//! CPU, so the machine code needs no translation. What differs is the
+//! platform underneath, so the loader's job is to:
+//!
+//! 1. [`prepare()`] a lightly patched copy of the image (pure): mark
+//!    it as a DLL, remove its entry point and import directory, and detach
+//!    its TLS callbacks, so the Windows loader maps it, relocates it,
+//!    allocates its static TLS and registers its unwind tables, but runs
+//!    none of its code and resolves none of its imports;
+//! 2. load that copy as a real module (debuggers, profilers, crash dumps
+//!    and stack walks all see it);
+//! 3. map the DLLs the title ships beside it the same way
+//!    (`load_title_dlls`);
+//! 4. bind every import ourselves through an [`ImportResolver`], our
+//!    runtime (`larp-hle`), the host or the title's DLLs, and route
+//!    anything unresolved to a generated stub that reports exactly what
+//!    was called;
+//! 5. initialise the title's DLLs, then run TLS callbacks and the entry
+//!    point on a thread with the stack size the image asks for; from then
+//!    on, pass every thread start and end on to the attached images.
 
-#[cfg(target_os = "linux")]
+pub mod resolve;
+pub use resolve::{ImportResolver, Provenance, Resolution};
+
+// Keep the existing Windows modules at crate scope.
+#[cfg(windows)]
+include!("windows_backend.rs");
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod linux;

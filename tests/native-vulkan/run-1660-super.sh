@@ -2,15 +2,40 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Run from a reviewed source checkout on a disposable Linux GPU host.
 set -euo pipefail
+export LC_ALL=C
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
-export SMOKE_REQUIRE_1660_SUPER=1
 unset VK_DRIVER_FILES VK_ICD_FILENAMES VK_ADD_DRIVER_FILES
+case "${1:-gtx}" in
+    gtx)
+        export SMOKE_REQUIRE_1660_SUPER=1
+        nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+        ;;
+    lavapipe)
+        unset SMOKE_REQUIRE_1660_SUPER
+        for icd in /usr/share/vulkan/icd.d/lvp_icd{.x86_64,}.json; do
+            if [[ -r "$icd" ]]; then export VK_DRIVER_FILES="$icd"; break; fi
+        done
+        : "${VK_DRIVER_FILES:?Lavapipe x86-64 ICD missing}"
+        ;;
+    *) echo "usage: $0 [gtx|lavapipe]" >&2; exit 2 ;;
+esac
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 git rev-parse HEAD
-nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+cargo +1.98.1 build --locked -p larp
+app="${CARGO_TARGET_DIR:-target}/debug/larp"
+readelf -h "$app" | grep 'Type:.*DYN'
+"$app" probe "$out/cache"
+"$app" probe "$out/cache" | tee "$out/warm.log"
+grep -q 'cache_loaded=true' "$out/warm.log"
 glslangValidator -V --target-env vulkan1.0 -o "$out/smoke.spv" tests/native-vulkan/smoke.comp
-cc -std=c11 -Wall -Wextra -Werror -fPIC -c tests/native-vulkan/vulkan.c -o "$out/vulkan.o"
+spirv-val --target-env vulkan1.0 "$out/smoke.spv"
+cc -std=c11 -Wall -Wextra -Werror -fPIC -c crates/larp-gpu/src/vulkan.c -o "$out/vulkan.o"
+readelf -rW "$out/vulkan.o" > "$out/relocations"
+if grep -Eq 'R_X86_64_32S?([[:space:]]|$)' "$out/relocations"; then
+    echo "Absolute 32-bit relocation in Vulkan object" >&2
+    exit 1
+fi
 ar rcs "$out/libsmoke.a" "$out/vulkan.o"
 SMOKE_SPV="$out/smoke.spv" rustc +1.98.1 --edition=2024 --test tests/native-vulkan/smoke.rs -L "native=$out" -l static=smoke -l vulkan -o "$out/smoke"
 "$out/smoke" native_vulkan_pipeline_gate --exact --nocapture
@@ -34,9 +59,9 @@ done
 SCALAR_SPV="$out/scalar.spv" "$out/smoke" native_translated_scalar_compute --exact --nocapture
 VECTOR_SPV="$out/vector.spv" "$out/smoke" native_translated_vector_compute --exact --nocapture
 MEMORY_SPV="$out/memory.spv" "$out/smoke" native_translated_memory_compute --exact --nocapture
-if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-    cc -std=c11 -Wall -Wextra -Werror tests/native-vulkan/wayland.c $(pkg-config --cflags --libs sdl2 vulkan) -o "$out/wsi"
+if [[ -n "${WAYLAND_DISPLAY:-}" && "${1:-gtx}" == gtx ]]; then
+    cc -std=c11 -Wall -Wextra -Werror -fPIE -pie tests/native-vulkan/wayland.c $(pkg-config --cflags --libs sdl2 vulkan) -o "$out/wsi"
     SDL_VIDEODRIVER=wayland timeout 30 "$out/wsi"
 else
-    echo "Wayland WSI not tested: no Wayland session."
+    echo "Wayland WSI skipped in this run."
 fi

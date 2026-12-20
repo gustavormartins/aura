@@ -1,12 +1,11 @@
-//! Platform-specific implementations. Windows uses the original runtime.
-//! The Linux implementation supports a restricted, interpreted PE64 subset.
+//! `larp`: the command-line front end.
+//!
+//! Every command reads the user's own files and writes only to stdout or to
+//! the user's cache directory (outside the repository).
+
+// Keep the existing Windows modules at crate scope.
 #[cfg(windows)]
-include!("windows_main.rs");
+include!("windows_backend.rs");
 
-#[cfg(target_os = "linux")]
-mod linux;
-
-#[cfg(target_os = "linux")]
-fn main() -> anyhow::Result<()> {
-    linux::run()
-}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+include!("linux.rs");

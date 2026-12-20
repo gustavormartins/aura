@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Independent native Wayland Vulkan WSI probe; one cleared frame. */
+ * Independent native Wayland Vulkan WSI probe; FIFO presentation timing. */
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
@@ -8,6 +8,11 @@
 #include <string.h>
 
 #define CHECK(x) do { VkResult r_=(x); if(r_!=VK_SUCCESS){fprintf(stderr,"%s: %d\n",#x,(int)r_);goto done;} }while(0)
+static int compare_ticks(const void *a, const void *b) {
+    Uint64 x = *(const Uint64 *)a, y = *(const Uint64 *)b;
+    return (x > y) - (x < y);
+}
+
 int main(void) {
     SDL_Window *win=NULL;
     VkInstance instance=VK_NULL_HANDLE;
@@ -15,7 +20,9 @@ int main(void) {
     VkDevice device=VK_NULL_HANDLE;
     VkSwapchainKHR swap=VK_NULL_HANDLE;
     VkCommandPool pool=VK_NULL_HANDLE;
-    VkSemaphore acquired=VK_NULL_HANDLE, rendered=VK_NULL_HANDLE;
+    VkSemaphore acquired=VK_NULL_HANDLE;
+    VkSemaphore *rendered=NULL;
+    uint32_t semaphore_count=0;
     VkPhysicalDevice *devices=NULL;
     VkSurfaceFormatKHR *formats=NULL;
     VkImage *images=NULL;
@@ -99,44 +106,60 @@ int main(void) {
     images=calloc(n,sizeof *images);if(!images)goto done;
     CHECK(vkGetSwapchainImagesKHR(device,swap,&n,images));
     VkSemaphoreCreateInfo sem={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    CHECK(vkCreateSemaphore(device,&sem,NULL,&acquired));CHECK(vkCreateSemaphore(device,&sem,NULL,&rendered));
+    CHECK(vkCreateSemaphore(device,&sem,NULL,&acquired));
+    // Present completion is tied to reacquiring that swapchain image.
+    rendered=calloc(n,sizeof *rendered);
+    if(!rendered)goto done;
+    for(;semaphore_count<n;++semaphore_count){
+        CHECK(vkCreateSemaphore(device,&sem,NULL,&rendered[semaphore_count]));
+    }
     VkCommandPoolCreateInfo pi={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=family};
     CHECK(vkCreateCommandPool(device,&pi,NULL,&pool));
     VkCommandBuffer cb;VkCommandBufferAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
     CHECK(vkAllocateCommandBuffers(device,&ai,&cb));
-    uint32_t index;
-    VkResult acquire=vkAcquireNextImageKHR(device,swap,UINT64_C(5000000000),acquired,VK_NULL_HANDLE,&index);
-    if(acquire!=VK_SUCCESS&&acquire!=VK_SUBOPTIMAL_KHR){fprintf(stderr,"Acquire: %d\n",acquire);goto done;}
-    VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    CHECK(vkBeginCommandBuffer(cb,&begin));
-    VkImageSubresourceRange range={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-    VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
-        .oldLayout=VK_IMAGE_LAYOUT_UNDEFINED,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=images[index],.subresourceRange=range};
-    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
-    VkClearColorValue color={.float32={0.1f,0.8f,0.2f,1}};
-    vkCmdClearColorImage(cb,images[index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&color,1,&range);
-    barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=0;
-    barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,NULL,0,NULL,1,&barrier);
-    CHECK(vkEndCommandBuffer(cb));
-    VkPipelineStageFlags stage=VK_PIPELINE_STAGE_TRANSFER_BIT;
-    VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.waitSemaphoreCount=1,.pWaitSemaphores=&acquired,.pWaitDstStageMask=&stage,
-        .commandBufferCount=1,.pCommandBuffers=&cb,.signalSemaphoreCount=1,.pSignalSemaphores=&rendered};
-    CHECK(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE));
-    VkPresentInfoKHR present={.sType=VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,.waitSemaphoreCount=1,.pWaitSemaphores=&rendered,
-        .swapchainCount=1,.pSwapchains=&swap,.pImageIndices=&index};
-    VkResult result=vkQueuePresentKHR(queue,&present);
-    if(result!=VK_SUCCESS&&result!=VK_SUBOPTIMAL_KHR){fprintf(stderr,"Present: %d\n",result);goto done;}
-    CHECK(vkQueueWaitIdle(queue));
-    SDL_PumpEvents();
-    fprintf(stderr,"Wayland Vulkan swapchain presented one frame (%ux%u).\n",extent.width,extent.height);
+    enum { FRAME_COUNT = 120 };
+    Uint64 ticks[FRAME_COUNT];
+    for (unsigned frame=0;frame<FRAME_COUNT;++frame) {
+        Uint64 begin_ticks=SDL_GetPerformanceCounter();
+        CHECK(vkResetCommandPool(device,pool,0));
+        uint32_t index;
+        VkResult acquire=vkAcquireNextImageKHR(device,swap,UINT64_C(5000000000),acquired,VK_NULL_HANDLE,&index);
+        if(acquire!=VK_SUCCESS&&acquire!=VK_SUBOPTIMAL_KHR){fprintf(stderr,"Acquire: %d\n",acquire);goto done;}
+        VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        CHECK(vkBeginCommandBuffer(cb,&begin));
+        VkImageSubresourceRange range={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+        VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout=VK_IMAGE_LAYOUT_UNDEFINED,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=images[index],.subresourceRange=range};
+        vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
+        VkClearColorValue color={.float32={0.1f,0.8f,0.2f,1}};
+        vkCmdClearColorImage(cb,images[index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&color,1,&range);
+        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=0;
+        barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,NULL,0,NULL,1,&barrier);
+        CHECK(vkEndCommandBuffer(cb));
+        VkPipelineStageFlags stage=VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.waitSemaphoreCount=1,.pWaitSemaphores=&acquired,.pWaitDstStageMask=&stage,
+            .commandBufferCount=1,.pCommandBuffers=&cb,.signalSemaphoreCount=1,.pSignalSemaphores=&rendered[index]};
+        CHECK(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE));
+        VkPresentInfoKHR present={.sType=VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,.waitSemaphoreCount=1,.pWaitSemaphores=&rendered[index],
+            .swapchainCount=1,.pSwapchains=&swap,.pImageIndices=&index};
+        VkResult result=vkQueuePresentKHR(queue,&present);
+        if(result!=VK_SUCCESS&&result!=VK_SUBOPTIMAL_KHR){fprintf(stderr,"Present: %d\n",result);goto done;}
+        CHECK(vkQueueWaitIdle(queue));
+        SDL_PumpEvents();
+        ticks[frame]=SDL_GetPerformanceCounter()-begin_ticks;
+    }
+    qsort(ticks,FRAME_COUNT,sizeof *ticks,compare_ticks);
+    double ms=1000.0/(double)SDL_GetPerformanceFrequency();
+    fprintf(stderr,"Wayland FIFO %ux%u synthetic frames=%d p50_ms=%.3f p99_ms=%.3f max_ms=%.3f\n",
+            extent.width,extent.height,FRAME_COUNT,ticks[59]*ms,ticks[118]*ms,ticks[119]*ms);
     ok=1;
 done:
     if(device){
         (void)vkDeviceWaitIdle(device);
         if(pool)vkDestroyCommandPool(device,pool,NULL);
-        if(rendered)vkDestroySemaphore(device,rendered,NULL);
+        for(uint32_t i=0;i<semaphore_count;++i)vkDestroySemaphore(device,rendered[i],NULL);
         if(acquired)vkDestroySemaphore(device,acquired,NULL);
         if(swap)vkDestroySwapchainKHR(device,swap,NULL);
         vkDestroyDevice(device,NULL);
@@ -144,6 +167,6 @@ done:
     if(surface)vkDestroySurfaceKHR(instance,surface,NULL);
     if(instance)vkDestroyInstance(instance,NULL);
     if(win)SDL_DestroyWindow(win);
-    SDL_Quit();free(extensions);free(devices);free(formats);free(images);
+    SDL_Quit();free(rendered);free(extensions);free(devices);free(formats);free(images);
     return ok?0:1;
 }

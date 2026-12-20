@@ -1,11 +1,25 @@
-//! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
-//! `src/texheap.rs`. Only a Windows target has D3D12.
+//! Builds the Linux Vulkan probe and its shaders, or the Windows D3D12 allocator.
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        let src = "../../tests/native-vulkan/vulkan.c";
-        println!("cargo:rerun-if-changed={src}");
-        cc::Build::new().std("c11").pic(true).file(src).compile("aura_vk");
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        for stage in ["offscreen.vert", "sampled.frag"] {
+            let source = format!("../../tests/native-vulkan/{stage}");
+            println!("cargo:rerun-if-changed={source}");
+            let status = std::process::Command::new("glslangValidator")
+                .args(["-V", "--target-env", "vulkan1.0", "-o"])
+                .arg(out.join(format!("{stage}.spv")))
+                .arg(source)
+                .status()
+                .expect("glslangValidator required for native Vulkan");
+            assert!(status.success(), "failed to compile {stage}");
+        }
+        println!("cargo:rerun-if-changed=src/vulkan.c");
+        cc::Build::new()
+            .std("c11")
+            .pic(true)
+            .file("src/vulkan.c")
+            .compile("aura_vulkan");
         println!("cargo:rustc-link-lib=vulkan");
         return;
     }

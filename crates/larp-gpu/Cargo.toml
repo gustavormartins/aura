@@ -8,14 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+larp-core.workspace = true
+blake3.workspace = true
 anyhow.workspace = true
 larp-shader.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
-larp-core.workspace = true
 larp-tracy.workspace = true
 larp-formats.workspace = true
 larp-pipeline.workspace = true
