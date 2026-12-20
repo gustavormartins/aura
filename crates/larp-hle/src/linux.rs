@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+pub mod files;
 mod memory;
 mod startup;
 mod sync;
@@ -179,6 +180,11 @@ impl ImportResolver for LinuxResolver {
             };
         }
         let (group, address) = match name.as_str() {
+            "CreateFileW" => ("file", files::open as *const ()),
+            "ReadFile" => ("file", files::read as *const ()),
+            "SetFilePointerEx" => ("file", files::seek as *const ()),
+            "GetFileSizeEx" => ("file", files::size as *const ()),
+            "CloseHandle" => ("handle", files::close as *const ()),
             "GetProcessHeap" => ("heap", memory::heap as *const ()),
             "HeapAlloc" => ("heap", memory::allocate as *const ()),
             "HeapReAlloc" => ("heap", memory::resize as *const ()),
