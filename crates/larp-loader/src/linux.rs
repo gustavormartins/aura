@@ -11,6 +11,7 @@ pub struct StagedImage {
     pub base: u64,
     bytes: Vec<u8>,
     sections: Vec<Range<usize>>,
+    functions: Vec<RuntimeFunction>,
 }
 
 impl StagedImage {
@@ -64,6 +65,7 @@ impl StagedImage {
             base,
             bytes,
             sections,
+            functions: Vec::new(),
         };
         if image.base != image.info.image_base {
             image.relocate(file)?;
@@ -89,6 +91,7 @@ impl StagedImage {
                 image.bytes[slot].copy_from_slice(&value.to_le_bytes());
             }
         }
+        image.functions = image.parse_functions()?;
         Ok(image)
     }
 
@@ -177,3 +180,6 @@ impl StagedImage {
 
 mod interpreter;
 pub use interpreter::Image;
+
+mod modules;
+pub use modules::{Modules, RuntimeFunction, read_image};

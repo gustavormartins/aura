@@ -2,10 +2,10 @@ mod inspect;
 mod interpreter;
 mod probe;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use larp_hle::linux::LinuxResolver;
-use larp_loader::linux::StagedImage;
+use larp_loader::linux::{Modules, StagedImage, read_image};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -33,6 +33,8 @@ enum Command {
     },
     /// Stage sections and report normal and delay imports. Never calls guest code.
     Preflight { file: PathBuf },
+    /// List DLL dependencies and guest exports without executing them.
+    Dependencies { directory: PathBuf },
     /// Exercise the built-in PE fixture and native driver. Supply a private cache path.
     Probe { cache: Option<PathBuf> },
     /// Run the synthetic scalar PE through the restricted interpreter.
@@ -59,9 +61,46 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Probe { cache: Some(cache) } => probe::run(&cache),
+        Command::Dependencies { directory } => {
+            let mut libraries = Modules::default();
+            let mut total_bytes = 0u64;
+            for entry in std::fs::read_dir(directory)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_file()
+                    || !path
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("dll"))
+                {
+                    continue;
+                }
+                let image = StagedImage::stage(&read_image(&path)?, None, &LinuxResolver)?;
+                total_bytes += u64::from(image.info.size_of_image);
+                ensure!(total_bytes <= 1024 * 1024 * 1024, "library budget exceeded");
+                libraries.load(&entry.file_name().to_string_lossy(), image)?;
+            }
+            for (name, image) in libraries.iter() {
+                for module in image.info.imports.iter().chain(&image.info.delay_imports) {
+                    for e in &module.entries {
+                        let state = if image.read_word(e.iat_slot_rva as usize)? != 0 {
+                            "HLE"
+                        } else if libraries.lookup(&module.dll, &e.symbol)?.is_some() {
+                            "export"
+                        } else {
+                            "missing"
+                        };
+                        println!(
+                            "{name}\t{}\t{}\t{state}",
+                            module.dll.to_ascii_lowercase(),
+                            e.symbol
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
         Command::Preflight { file } => {
-            let data =
-                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let data = read_image(&file)?;
             let image = StagedImage::stage(&data, None, &LinuxResolver)?;
             let tls = image.tls_template()?;
             let info = &image.info;
@@ -81,11 +120,12 @@ fn main() -> Result<()> {
                 }
             }
             println!(
-                "sections={} TLS_bytes={} callbacks={} unwind={} slots={} unresolved={}",
+                "sections={} TLS_bytes={} callbacks={} unwind={} functions={} slots={} unresolved={}",
                 info.sections.len(),
                 tls.len(),
                 info.tls.as_ref().map_or(0, |t| t.callback_rvas.len()),
                 info.has_exception_table,
+                image.functions().len(),
                 total,
                 image.missing.len()
             );

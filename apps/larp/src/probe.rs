@@ -150,3 +150,73 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use larp_loader::linux::Modules;
+    use larp_pe::ExportInfo;
+    fn dll(target: Option<&str>) -> StagedImage {
+        let mut data = fixture();
+        data[0x96..0x98].copy_from_slice(&0x2000u16.to_le_bytes());
+        let mut image = StagedImage::stage(&data, None, &LinuxResolver).unwrap();
+        image.info.exports.push(ExportInfo {
+            name: Some("Value".into()),
+            ordinal: 12,
+            rva: target.is_none().then_some(0x11c0),
+            forward: target.map(String::from),
+        });
+        image
+    }
+    #[test]
+    fn guest_export_is_metadata_not_host_code() {
+        let mut libs = Modules::default();
+        libs.load("a.dll", dll(Some("B.#12"))).unwrap();
+        libs.load("B.DLL", dll(None)).unwrap();
+        assert!(libs.load("b.dll", dll(None)).is_err());
+        assert!(libs.load("../d.dll", dll(None)).is_err());
+        let expected = Some(("b.dll", 0x11c0));
+        let named = ImportSymbol::Name {
+            name: "Value".into(),
+            hint: 7,
+        };
+        assert_eq!(libs.lookup("A", &named).unwrap(), expected);
+        assert_eq!(
+            libs.lookup("b", &ImportSymbol::Ordinal(12)).unwrap(),
+            expected
+        );
+        assert_eq!(libs.lookup("b", &ImportSymbol::Ordinal(7)).unwrap(), None);
+        libs.load("c.dll", dll(Some("c.Value"))).unwrap();
+        assert!(libs.lookup("c", &named).is_err());
+    }
+    #[test]
+    fn win64_pdata_bounds_and_stack_recovery() {
+        let mut data = fixture();
+        // Single function at 0x1200. PUSH_NONVOL and 32 bytes of stack allocation.
+        for (off, value) in [
+            (0x120, 0x1220u32),
+            (0x124, 12),
+            (0x1ac, 0x60000020),
+            (0x420, 0x1200),
+            (0x424, 0x1210),
+            (0x428, 0x1240),
+        ] {
+            data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        data[0x440..0x448].copy_from_slice(&[1, 5, 2, 0, 5, 0x32, 1, 0x30]);
+        let image = StagedImage::stage(&data, None, &LinuxResolver).unwrap();
+        let pc = BASE + 0x1205;
+        assert!(image.function_at(pc).is_some());
+        assert!(image.function_at(BASE + 0x1210).is_none());
+        let mut stack = [0u8; 48];
+        stack[40..].copy_from_slice(&(BASE + 0x1270).to_le_bytes());
+        assert_eq!(image.unwind_body(pc, &stack).unwrap(), (BASE + 0x1270, 48));
+        assert!(image.unwind_body(pc, &stack[..47]).is_err());
+        assert!(image.unwind_body(pc - 1, &stack).is_err());
+        data[0x445] = 0x0a;
+        let image = StagedImage::stage(&data, None, &LinuxResolver).unwrap();
+        assert!(image.unwind_body(pc, &stack).is_err());
+        data[0x124] = 11;
+        assert!(StagedImage::stage(&data, None, &LinuxResolver).is_err());
+    }
+}
