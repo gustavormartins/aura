@@ -15,6 +15,11 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+// Declare the macro-exporting module outside include! so Windows can use
+// crate::hle_export without a macro-expanded absolute path.
+#[cfg(windows)]
+mod registry;
+
 // Keep the existing Windows modules at crate scope.
 #[cfg(windows)]
 include!("windows_backend.rs");
