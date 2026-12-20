@@ -286,6 +286,7 @@ dependencies = [
  "larp-loader",
  "larp-pe",
  "larp-tracy",
+ "libc",
  "opus-pure",
  "tracing",
  "windows",

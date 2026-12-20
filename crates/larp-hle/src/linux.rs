@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod memory;
 mod startup;
 mod sync;
 pub struct LinuxResolver;
@@ -66,6 +67,7 @@ macro_rules! crt_shim {
         }
     };
 }
+crt_shim!(realloc(p:*mut c_void,n:usize)->*mut c_void);
 crt_shim!(malloc(size:usize)->*mut c_void);
 crt_shim!(calloc(count:usize,size:usize)->*mut c_void);
 crt_shim!(free(block:*mut c_void)->());
@@ -159,8 +161,10 @@ impl ImportResolver for LinuxResolver {
         if dll.eq_ignore_ascii_case("api-ms-win-crt-heap-l1-1-0.dll") {
             return match name.as_str() {
                 "malloc" => found(malloc as *const ()),
-                "calloc" => found(calloc as *const ()),
-                "free" => found(free as *const ()),
+                "realloc" => found(realloc as *const ()),
+                "_aligned_malloc" => found(memory::aligned as *const ()),
+                "calloc" | "_calloc_base" => found(calloc as *const ()),
+                "free" | "_free_base" | "_aligned_free" => found(free as *const ()),
                 _ => Resolution::Missing,
             };
         }
@@ -175,6 +179,12 @@ impl ImportResolver for LinuxResolver {
             };
         }
         let (group, address) = match name.as_str() {
+            "GetProcessHeap" => ("heap", memory::heap as *const ()),
+            "HeapAlloc" => ("heap", memory::allocate as *const ()),
+            "HeapReAlloc" => ("heap", memory::resize as *const ()),
+            "HeapFree" => ("heap", memory::release as *const ()),
+            "VirtualAlloc" => ("memory", memory::virtual_alloc as *const ()),
+            "VirtualFree" => ("memory", memory::virtual_free as *const ()),
             "TlsAlloc" => ("processthreads", startup::tls_alloc as *const ()),
             "TlsGetValue" => ("processthreads", startup::tls_get as *const ()),
             "TlsSetValue" => ("processthreads", startup::tls_set as *const ()),
